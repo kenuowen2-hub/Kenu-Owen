@@ -1,0 +1,6 @@
+{
+  "name": "DARS 2.0 — Daily Agent Reporting System",
+  "description": "Production-grade financial field operations, daily agent reporting, bit subscription, audit, Excel sync, and offline-capable desktop & web platform backed by Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

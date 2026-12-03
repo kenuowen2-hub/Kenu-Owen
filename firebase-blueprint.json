@@ -1,0 +1,537 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "DARS 2.0 user profile, role assignment, zone scope, and account status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^[a-zA-Z0-9_.-]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^[a-z0-9_.-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "roleId": { "type": "string", "enum": ["administrator", "supervisor", "agent", "accountant"] },
+        "zoneIds": { "type": "array" },
+        "agentId": { "type": "string", "maxLength": 128 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "username", "usernameLower", "email", "fullName", "roleId", "isActive", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "RoleDefinition": {
+      "title": "RoleDefinition",
+      "description": "System role and permission flags.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["administrator", "supervisor", "agent", "accountant"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 300 },
+        "permissions": { "type": "object" },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "name", "permissions", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "PermissionPolicy": {
+      "title": "PermissionPolicy",
+      "description": "Module-level granular action permissions.",
+      "type": "object",
+      "properties": {
+        "moduleKey": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9_]+$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "actions": { "type": "object" },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["moduleKey", "label", "actions", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "Zone": {
+      "title": "Zone",
+      "description": "Operational reporting zone.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 24, "pattern": "^[A-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "region": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 500 },
+        "supervisorIds": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["code", "name", "isActive", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "Agent": {
+      "title": "Agent",
+      "description": "Field collection agent assigned to a zone and supervisor.",
+      "type": "object",
+      "properties": {
+        "agentCode": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "username": { "type": "string", "maxLength": 48 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "employmentStatus": { "type": "string", "enum": ["Active", "Suspended", "Inactive"] },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["agentCode", "fullName", "zoneId", "employmentStatus", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "SupervisorAssignment": {
+      "title": "SupervisorAssignment",
+      "description": "Historical and active supervisor-to-agent assignment.",
+      "type": "object",
+      "properties": {
+        "supervisorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "effectiveFrom": { "type": "string", "maxLength": 40 },
+        "effectiveTo": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Active", "Ended"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["supervisorId", "agentId", "zoneId", "effectiveFrom", "status", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "DailyReport": {
+      "title": "DailyReport",
+      "description": "Daily field agent summary report with GHS amounts stored in integer minor units (pesewas).",
+      "type": "object",
+      "properties": {
+        "reportCode": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[A-Z0-9_-]+$" },
+        "reportingDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "agentUserId": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "zoneName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "amountCollectedMinor": { "type": "integer" },
+        "newCustomersCount": { "type": "integer" },
+        "subscribersCount": { "type": "integer" },
+        "loanApplicantsCount": { "type": "integer" },
+        "loanApplicantsAmountMinor": { "type": "integer" },
+        "savingsAccountsCount": { "type": "integer" },
+        "fixedDepositsCount": { "type": "integer" },
+        "totalWithdrawalsMinor": { "type": "integer" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["Draft", "Submitted", "Pending Approval", "Approved", "Rejected", "Archived"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "rejectedBy": { "type": "string", "maxLength": 128 },
+        "rejectedAt": { "type": "string", "maxLength": 64 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 160, "pattern": "^[a-zA-Z0-9_:\\-]+$" },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["reportCode", "reportingDate", "agentId", "agentName", "zoneId", "zoneName", "amountCollectedMinor", "newCustomersCount", "subscribersCount", "loanApplicantsCount", "loanApplicantsAmountMinor", "savingsAccountsCount", "fixedDepositsCount", "totalWithdrawalsMinor", "status", "idempotencyKey", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "BitSubscription": {
+      "title": "BitSubscription",
+      "description": "Bit subscription contract with precision-safe integer minor units.",
+      "type": "object",
+      "properties": {
+        "subscriptionRef": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[A-Z0-9_-]+$" },
+        "subscriberName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "subscriberPhone": { "type": "string", "maxLength": 32 },
+        "subscriberAddress": { "type": "string", "maxLength": 300 },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentUserId": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "subscriptionDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "planName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "expectedAmountMinor": { "type": "integer" },
+        "paidAmountMinor": { "type": "integer" },
+        "outstandingBalanceMinor": { "type": "integer" },
+        "paymentFrequency": { "type": "string", "enum": ["Daily", "Weekly", "Monthly", "Custom"] },
+        "status": { "type": "string", "enum": ["Active", "Completed", "Defaulted", "Suspended", "Cancelled"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["subscriptionRef", "subscriberName", "agentId", "zoneId", "subscriptionDate", "planName", "expectedAmountMinor", "paidAmountMinor", "outstandingBalanceMinor", "paymentFrequency", "status", "idempotencyKey", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "BitPayment": {
+      "title": "BitPayment",
+      "description": "Individual payment applied toward a bit subscription via trusted backend transaction.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subscriptionRef": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "agentUserId": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "amountMinor": { "type": "integer" },
+        "paymentDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "enum": ["Cash", "Mobile Money", "Bank Transfer", "Other"] },
+        "receiptRef": { "type": "string", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["subscriptionId", "subscriptionRef", "agentId", "zoneId", "amountMinor", "paymentDate", "paymentMethod", "idempotencyKey", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "BitPage": {
+      "title": "BitPage",
+      "description": "Bit booklet/page issuance and completion tracking.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pageNumber": { "type": "integer" },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "agentUserId": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Open", "Completed", "Voided"] },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["subscriptionId", "pageNumber", "agentId", "zoneId", "status", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "BitChange": {
+      "title": "BitChange",
+      "description": "Controlled bit change request with previous/new state and reversal capability.",
+      "type": "object",
+      "properties": {
+        "changeRef": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[A-Z0-9_-]+$" },
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subscriptionRef": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "changeType": { "type": "string", "enum": ["PlanAdjustment", "AgentReassignment", "ZoneTransfer", "SubscriberCorrection", "StatusUpdate"] },
+        "previousDetails": { "type": "object" },
+        "newDetails": { "type": "object" },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 1000 },
+        "agentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "agentUserId": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supervisorId": { "type": "string", "maxLength": 128 },
+        "requestDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "approvalStatus": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Reversed"] },
+        "reviewedBy": { "type": "string", "maxLength": 128 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "reversalReason": { "type": "string", "maxLength": 500 },
+        "reversedBy": { "type": "string", "maxLength": 128 },
+        "reversedAt": { "type": "string", "maxLength": 64 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["changeRef", "subscriptionId", "subscriptionRef", "changeType", "previousDetails", "newDetails", "reason", "agentId", "zoneId", "requestDate", "approvalStatus", "idempotencyKey", "recordStatus", "version", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "BitPreviousHistory": {
+      "title": "BitPreviousHistory",
+      "description": "Immutable archive of previous subscription state captured prior to approved changes.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "changeId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "zoneId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "snapshot": { "type": "object" },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["subscriptionId", "changeId", "zoneId", "snapshot", "recordedBy", "createdAt", "createdBy"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and operational audit record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userRole": { "type": "string", "maxLength": 64 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "recordType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "recordRef": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "beforeSummary": { "type": "string", "maxLength": 1000 },
+        "afterSummary": { "type": "string", "maxLength": 1000 },
+        "deviceMeta": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["userId", "action", "recordType", "recordRef", "summary", "createdAt", "createdBy"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Operational notification for approvals, sync alerts, or administrative actions.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string", "maxLength": 128 },
+        "targetRole": { "type": "string", "maxLength": 64 },
+        "zoneId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "category": { "type": "string", "enum": ["approval", "sync", "system", "security"] },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["title", "message", "category", "isRead", "createdAt", "createdBy"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Configurable organization, theme, language, and financial business rules.",
+      "type": "object",
+      "properties": {
+        "organizationName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "organizationLogoUrl": { "type": "string", "maxLength": 400 },
+        "currencyCode": { "type": "string", "enum": ["GHS"] },
+        "defaultTheme": { "type": "string", "enum": ["light", "dark"] },
+        "language": { "type": "string", "enum": ["en", "fr", "tw"] },
+        "allowDuplicateDailyReports": { "type": "boolean" },
+        "requireLoanApplicantsAmount": { "type": "boolean" },
+        "bitMinPaymentMinor": { "type": "integer" },
+        "bitDefaultCycleDays": { "type": "integer" },
+        "backupSchedule": { "type": "string", "enum": ["Manual", "Daily", "Weekly"] },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["organizationName", "currencyCode", "defaultTheme", "language", "allowDuplicateDailyReports", "requireLoanApplicantsAmount", "bitMinPaymentMinor", "bitDefaultCycleDays", "backupSchedule", "updatedAt", "updatedBy"]
+    },
+    "SystemMetadata": {
+      "title": "SystemMetadata",
+      "description": "Fresh start initialization marker and schema version.",
+      "type": "object",
+      "properties": {
+        "initialized": { "type": "boolean" },
+        "schemaVersion": { "type": "string", "maxLength": 32 },
+        "firstAdminUid": { "type": "string", "maxLength": 128 },
+        "firstAdminEmail": { "type": "string", "maxLength": 160 },
+        "appVersion": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["initialized", "schemaVersion", "firstAdminUid", "appVersion", "createdAt", "updatedAt"]
+    },
+    "BackupRecord": {
+      "title": "BackupRecord",
+      "description": "Backup metadata, checksum, record counts, and snapshot storage reference.",
+      "type": "object",
+      "properties": {
+        "backupRef": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "backupType": { "type": "string", "enum": ["Manual", "Scheduled", "Pre-Destructive"] },
+        "checksum": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "totalRecords": { "type": "integer" },
+        "recordCounts": { "type": "object" },
+        "payload": { "type": "object" },
+        "status": { "type": "string", "enum": ["Verified", "Restored", "Failed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["backupRef", "backupType", "checksum", "totalRecords", "recordCounts", "status", "createdAt", "createdBy"]
+    },
+    "SyncLog": {
+      "title": "SyncLog",
+      "description": "Client synchronization attempt log.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["web", "desktop"] },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "attemptedCount": { "type": "integer" },
+        "succeededCount": { "type": "integer" },
+        "failedCount": { "type": "integer" },
+        "conflictCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["Success", "Partial", "Failed"] },
+        "errorSummary": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["deviceId", "platform", "userId", "attemptedCount", "succeededCount", "failedCount", "conflictCount", "status", "createdAt", "createdBy"]
+    },
+    "SyncConflict": {
+      "title": "SyncConflict",
+      "description": "Version conflict detected during offline synchronization.",
+      "type": "object",
+      "properties": {
+        "entityType": { "type": "string", "maxLength": 64 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "localVersion": { "type": "integer" },
+        "serverVersion": { "type": "integer" },
+        "localPayload": { "type": "object" },
+        "serverPayload": { "type": "object" },
+        "status": { "type": "string", "enum": ["Open", "ResolvedKeepServer", "ResolvedUseLocal", "ResolvedMerged"] },
+        "zoneId": { "type": "string", "maxLength": 128 },
+        "resolvedBy": { "type": "string", "maxLength": 128 },
+        "resolvedAt": { "type": "string", "maxLength": 64 },
+        "recordStatus": { "type": "string", "enum": ["active", "deleted"] },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["entityType", "entityId", "idempotencyKey", "localVersion", "serverVersion", "status", "createdAt", "updatedAt", "createdBy", "updatedBy"]
+    },
+    "DeletedRecord": {
+      "title": "DeletedRecord",
+      "description": "Soft-deleted record held in the Recycle Bin for recovery or purge.",
+      "type": "object",
+      "properties": {
+        "entityType": { "type": "string", "maxLength": 64 },
+        "originalCollection": { "type": "string", "maxLength": 64 },
+        "originalId": { "type": "string", "maxLength": 128 },
+        "recordRef": { "type": "string", "maxLength": 128 },
+        "zoneId": { "type": "string", "maxLength": 128 },
+        "snapshot": { "type": "object" },
+        "status": { "type": "string", "enum": ["InRecycleBin", "Restored", "Purged"] },
+        "reason": { "type": "string", "maxLength": 400 },
+        "deletedBy": { "type": "string", "maxLength": 128 },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "restoredBy": { "type": "string", "maxLength": 128 },
+        "restoredAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["entityType", "originalCollection", "originalId", "recordRef", "snapshot", "status", "deletedBy", "deletedAt", "createdAt", "createdBy"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User accounts, roles, and zone scope. Access restricted to owner or Administrator."
+    },
+    "/roles/{roleId}": {
+      "schema": { "$ref": "#/entities/RoleDefinition" },
+      "description": "Initial and custom role permission definitions."
+    },
+    "/permissions/{permissionId}": {
+      "schema": { "$ref": "#/entities/PermissionPolicy" },
+      "description": "Module-level action permissions."
+    },
+    "/zones/{zoneId}": {
+      "schema": { "$ref": "#/entities/Zone" },
+      "description": "Operational zones."
+    },
+    "/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/Agent" },
+      "description": "Field agents linked to zones and supervisors."
+    },
+    "/supervisor_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/SupervisorAssignment" },
+      "description": "Supervisor-to-agent assignment history."
+    },
+    "/daily_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/DailyReport" },
+      "description": "Daily agent summary reports."
+    },
+    "/bit_subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/BitSubscription" },
+      "description": "Bit subscription contracts."
+    },
+    "/bit_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/BitPayment" },
+      "description": "Bit subscription payment records."
+    },
+    "/bit_pages/{pageId}": {
+      "schema": { "$ref": "#/entities/BitPage" },
+      "description": "Bit booklet page tracking."
+    },
+    "/bit_changes/{changeId}": {
+      "schema": { "$ref": "#/entities/BitChange" },
+      "description": "Bit change requests, approvals, and reversals."
+    },
+    "/bit_previous_history/{historyId}": {
+      "schema": { "$ref": "#/entities/BitPreviousHistory" },
+      "description": "Immutable snapshots of prior bit subscription state."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit trail."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "System and approval notifications."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Global application settings and configurable business rules."
+    },
+    "/system_metadata/{metaId}": {
+      "schema": { "$ref": "#/entities/SystemMetadata" },
+      "description": "Fresh-start bootstrap and schema metadata."
+    },
+    "/backup_history/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupRecord" },
+      "description": "Backup metadata, checksums, and snapshots."
+    },
+    "/sync_logs/{syncLogId}": {
+      "schema": { "$ref": "#/entities/SyncLog" },
+      "description": "Synchronization attempt history."
+    },
+    "/sync_conflicts/{conflictId}": {
+      "schema": { "$ref": "#/entities/SyncConflict" },
+      "description": "Unresolved and resolved sync conflicts."
+    },
+    "/deleted_records/{deletedId}": {
+      "schema": { "$ref": "#/entities/DeletedRecord" },
+      "description": "Recycle Bin soft-deleted records."
+    }
+  }
+}

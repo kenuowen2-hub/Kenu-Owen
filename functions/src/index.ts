@@ -1,0 +1,738 @@
+import * as crypto from 'node:crypto';
+import { initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { setGlobalOptions } from 'firebase-functions/v2';
+import { HttpsError, onCall, onRequest } from 'firebase-functions/v2/https';
+import { onSchedule } from 'firebase-functions/v2/scheduler';
+
+setGlobalOptions({ region: 'us-central1' });
+
+const app = initializeApp();
+const FIRESTORE_DATABASE_ID = process.env.FIRESTORE_DATABASE_ID?.trim();
+const db =
+  FIRESTORE_DATABASE_ID && FIRESTORE_DATABASE_ID !== '(default)'
+    ? getFirestore(app, FIRESTORE_DATABASE_ID)
+    : getFirestore(app);
+const adminAuth = getAuth(app);
+
+const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const VALID_ROLES = new Set(['administrator', 'supervisor', 'agent', 'accountant']);
+const VALID_PAYMENT_METHODS = new Set(['Cash', 'Mobile Money', 'Bank Transfer', 'Other']);
+const VALID_SUB_STATUSES = new Set(['Active', 'Completed', 'Defaulted', 'Suspended', 'Cancelled']);
+
+interface CallerContext {
+  uid: string;
+  email: string;
+  roleId: 'administrator' | 'supervisor' | 'agent' | 'accountant';
+  zoneIds: string[];
+  isAdmin: boolean;
+}
+
+function makeServerDocId(prefix: string): string {
+  const rand = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const ts = Date.now().toString(36).toUpperCase();
+  return `${prefix}_${ts}_${rand}`;
+}
+
+async function getCallerContext(authInfo: {
+  uid: string;
+  token: { email?: string; email_verified?: boolean };
+} | undefined): Promise<CallerContext> {
+  if (!authInfo) {
+    throw new HttpsError('unauthenticated', 'Authentication required.');
+  }
+  if (!authInfo.token.email_verified) {
+    throw new HttpsError('permission-denied', 'Verified email address required.');
+  }
+
+  const email = String(authInfo.token.email ?? '');
+  const [userSnap, metaSnap] = await Promise.all([
+    db.collection('users').doc(authInfo.uid).get(),
+    db.collection('system_metadata').doc('bootstrap').get(),
+  ]);
+
+  if (!metaSnap.exists && email === 'kenuowen2@gmail.com') {
+    return {
+      uid: authInfo.uid,
+      email,
+      roleId: 'administrator',
+      zoneIds: [],
+      isAdmin: true,
+    };
+  }
+
+  if (!userSnap.exists) {
+    throw new HttpsError('permission-denied', 'Caller profile does not exist.');
+  }
+  const data = userSnap.data() ?? {};
+  if (data.isActive !== true || data.recordStatus !== 'active') {
+    throw new HttpsError('permission-denied', 'User account is inactive or deleted.');
+  }
+  const roleId = String(data.roleId ?? '');
+  if (!VALID_ROLES.has(roleId)) {
+    throw new HttpsError('permission-denied', 'Invalid user role.');
+  }
+
+  return {
+    uid: authInfo.uid,
+    email,
+    roleId: roleId as CallerContext['roleId'],
+    zoneIds: Array.isArray(data.zoneIds) ? data.zoneIds.map(String) : [],
+    isAdmin: roleId === 'administrator',
+  };
+}
+
+async function assertCallerIsAdmin(authInfo: {
+  uid: string;
+  token: { email?: string; email_verified?: boolean };
+} | undefined): Promise<CallerContext> {
+  const ctx = await getCallerContext(authInfo);
+  if (!ctx.isAdmin) {
+    throw new HttpsError('permission-denied', 'Administrator privileges required.');
+  }
+  return ctx;
+}
+
+async function assertRolePermission(
+  ctx: CallerContext,
+  moduleKey: string,
+  action: string
+): Promise<void> {
+  if (ctx.isAdmin) return;
+  if (ctx.roleId === 'accountant' && action !== 'view' && action !== 'export') {
+    throw new HttpsError('permission-denied', 'Accountant role is strictly read-only.');
+  }
+  const roleSnap = await db.collection('roles').doc(ctx.roleId).get();
+  if (!roleSnap.exists) {
+    throw new HttpsError('permission-denied', 'Assigned role definition was not found.');
+  }
+  const roleData = roleSnap.data() ?? {};
+  if (roleData.recordStatus !== 'active') {
+    throw new HttpsError('permission-denied', 'Assigned role is inactive.');
+  }
+  const perms = (roleData.permissions ?? {}) as Record<string, Record<string, unknown>>;
+  if (perms[moduleKey]?.[action] !== true) {
+    throw new HttpsError(
+      'permission-denied',
+      `Permission "${moduleKey}.${action}" is not granted for role ${ctx.roleId}.`
+    );
+  }
+}
+
+/**
+ * Resolves a staff username to its Firebase Auth login email without exposing
+ * unauthenticated read access on the /users Firestore collection.
+ */
+export const resolveUsername = onRequest({ cors: true }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ error: 'Method not allowed' });
+    return;
+  }
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  if (!rawUsername || !/^[a-z0-9_.-]{3,48}$/.test(rawUsername)) {
+    res.status(400).json({ error: 'Invalid username format.' });
+    return;
+  }
+
+  const snap = await db
+    .collection('users')
+    .where('usernameLower', '==', rawUsername)
+    .where('isActive', '==', true)
+    .where('recordStatus', '==', 'active')
+    .limit(1)
+    .get();
+
+  if (snap.empty) {
+    res.status(404).json({ error: 'Account not found or inactive.' });
+    return;
+  }
+
+  const user = snap.docs[0].data();
+  res.status(200).json({ email: String(user.email) });
+});
+
+/**
+ * Checks whether a username is available without leaking any user profiles or emails.
+ */
+export const checkUsernameAvailability = onCall({ cors: true }, async (request) => {
+  if (!request.auth || !request.auth.token.email_verified) {
+    throw new HttpsError('unauthenticated', 'Verified authentication required.');
+  }
+  const { username, excludeUid } = (request.data ?? {}) as {
+    username?: string;
+    excludeUid?: string;
+  };
+  const lower = typeof username === 'string' ? username.trim().toLowerCase() : '';
+  if (!/^[a-z0-9_.-]{3,48}$/.test(lower)) {
+    throw new HttpsError('invalid-argument', 'Username must be 3-48 valid characters.');
+  }
+
+  const snap = await db
+    .collection('users')
+    .where('usernameLower', '==', lower)
+    .limit(5)
+    .get();
+
+  const available = snap.docs.every((d) => Boolean(excludeUid) && d.id === excludeUid);
+  return { available };
+});
+
+/**
+ * Allows verified Administrators to provision a Firebase Authentication account
+ * and matching Firestore user profile atomically.
+ */
+export const adminCreateStaffUser = onCall({ cors: true }, async (request) => {
+  const ctx = await assertCallerIsAdmin(request.auth);
+
+  const { email, password, username, fullName, roleId, zoneIds, supervisorId } = (request.data ?? {}) as {
+    email?: string;
+    password?: string;
+    username?: string;
+    fullName?: string;
+    roleId?: string;
+    zoneIds?: string[];
+    supervisorId?: string;
+  };
+
+  if (!email || !password || password.length < 8 || !username || !fullName || !roleId) {
+    throw new HttpsError('invalid-argument', 'Missing required staff fields or weak password.');
+  }
+  if (!VALID_ROLES.has(roleId)) {
+    throw new HttpsError('invalid-argument', 'Invalid roleId.');
+  }
+
+  const cleanUsername = username.trim();
+  const usernameLower = cleanUsername.toLowerCase();
+  if (!/^[a-z0-9_.-]{3,48}$/.test(usernameLower)) {
+    throw new HttpsError('invalid-argument', 'Invalid username format.');
+  }
+
+  const dupSnap = await db.collection('users').where('usernameLower', '==', usernameLower).limit(1).get();
+  if (!dupSnap.empty) {
+    throw new HttpsError('already-exists', 'Username is already taken.');
+  }
+
+  const createdUser = await adminAuth.createUser({
+    email: email.trim(),
+    password,
+    displayName: fullName.trim(),
+    emailVerified: true,
+  });
+
+  const now = FieldValue.serverTimestamp();
+  await db.collection('users').doc(createdUser.uid).set({
+    uid: createdUser.uid,
+    username: cleanUsername,
+    usernameLower,
+    email: email.trim(),
+    fullName: fullName.trim().slice(0, 120),
+    roleId,
+    zoneIds: Array.isArray(zoneIds) ? zoneIds.map(String).slice(0, 50) : [],
+    ...(supervisorId ? { supervisorId: String(supervisorId).slice(0, 128) } : {}),
+    isActive: true,
+    recordStatus: 'active',
+    version: 1,
+    createdAt: now,
+    updatedAt: now,
+    createdBy: ctx.uid,
+    updatedBy: ctx.uid,
+  });
+
+  await db.collection('audit_logs').add({
+    userId: ctx.uid,
+    userEmail: ctx.email,
+    userRole: 'administrator',
+    action: 'ADMIN_CREATE_STAFF_USER',
+    recordType: 'users',
+    recordRef: createdUser.uid,
+    summary: `Provisioned staff user ${cleanUsername} (${roleId}).`,
+    createdAt: now,
+    createdBy: ctx.uid,
+  });
+
+  return { uid: createdUser.uid };
+});
+
+/**
+ * Allows verified Administrators to reset a staff user's password securely.
+ */
+export const adminResetStaffPassword = onCall({ cors: true }, async (request) => {
+  const ctx = await assertCallerIsAdmin(request.auth);
+
+  const { targetUid, newPassword } = (request.data ?? {}) as {
+    targetUid?: string;
+    newPassword?: string;
+  };
+  if (!targetUid || !VALID_ID_RE.test(targetUid) || !newPassword || newPassword.length < 8) {
+    throw new HttpsError('invalid-argument', 'Target UID and password (min 8 chars) required.');
+  }
+
+  await adminAuth.updateUser(targetUid, { password: newPassword });
+
+  await db.collection('audit_logs').add({
+    userId: ctx.uid,
+    userEmail: ctx.email,
+    userRole: 'administrator',
+    action: 'ADMIN_RESET_PASSWORD',
+    recordType: 'users',
+    recordRef: targetUid,
+    summary: `Administrator reset password for user ${targetUid}.`,
+    createdAt: FieldValue.serverTimestamp(),
+    createdBy: ctx.uid,
+  });
+
+  return { ok: true };
+});
+
+/**
+ * Transactional Bit Payment recording with duplicate idempotencyKey protection,
+ * minimum payment validation, zone/ownership enforcement, and atomic balance update.
+ */
+export const recordBitPayment = onCall({ cors: true }, async (request) => {
+  const ctx = await getCallerContext(request.auth);
+  if (ctx.roleId === 'accountant') {
+    throw new HttpsError('permission-denied', 'Accountants have read-only access.');
+  }
+  await assertRolePermission(ctx, 'bit_subscriptions', 'edit');
+
+  const {
+    subscriptionId,
+    amountMinor,
+    paymentDate,
+    paymentMethod,
+    receiptRef,
+    notes,
+    idempotencyKey,
+  } = (request.data ?? {}) as {
+    subscriptionId?: string;
+    amountMinor?: number;
+    paymentDate?: string;
+    paymentMethod?: string;
+    receiptRef?: string;
+    notes?: string;
+    idempotencyKey?: string;
+  };
+
+  if (!subscriptionId || !VALID_ID_RE.test(subscriptionId)) {
+    throw new HttpsError('invalid-argument', 'Valid subscriptionId is required.');
+  }
+  if (typeof amountMinor !== 'number' || !Number.isInteger(amountMinor) || amountMinor <= 0) {
+    throw new HttpsError('invalid-argument', 'amountMinor must be a positive integer.');
+  }
+  if (!paymentDate || !VALID_DATE_RE.test(paymentDate)) {
+    throw new HttpsError('invalid-argument', 'paymentDate must be YYYY-MM-DD.');
+  }
+  if (!paymentMethod || !VALID_PAYMENT_METHODS.has(paymentMethod)) {
+    throw new HttpsError('invalid-argument', 'Invalid paymentMethod.');
+  }
+  const cleanKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+  if (!/^[a-zA-Z0-9_:-]{3,160}$/.test(cleanKey)) {
+    throw new HttpsError('invalid-argument', 'Valid idempotencyKey is required.');
+  }
+
+  const cleanReceipt = typeof receiptRef === 'string' ? receiptRef.trim().slice(0, 64) : '';
+  const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 500) : '';
+
+  const result = await db.runTransaction(async (tx) => {
+    const settingsRef = db.collection('settings').doc('system');
+    const subRef = db.collection('bit_subscriptions').doc(subscriptionId);
+    const dupQuery = db
+      .collection('bit_payments')
+      .where('idempotencyKey', '==', cleanKey)
+      .limit(1);
+
+    const [settingsSnap, subSnap, dupSnap] = await Promise.all([
+      tx.get(settingsRef),
+      tx.get(subRef),
+      tx.get(dupQuery),
+    ]);
+
+    if (!dupSnap.empty) {
+      throw new HttpsError(
+        'already-exists',
+        'Duplicate payment rejected: a payment with this idempotencyKey already exists.'
+      );
+    }
+
+    if (!subSnap.exists) {
+      throw new HttpsError('not-found', 'Bit subscription not found.');
+    }
+    const sub = subSnap.data() ?? {};
+    if (sub.recordStatus !== 'active' || sub.status === 'Cancelled') {
+      throw new HttpsError('failed-precondition', 'Cannot record payment on inactive or cancelled subscription.');
+    }
+
+    const minPaymentMinor = Number(settingsSnap.data()?.bitMinPaymentMinor ?? 0);
+    if (amountMinor < minPaymentMinor) {
+      throw new HttpsError(
+        'invalid-argument',
+        `Payment must be at least ${minPaymentMinor} pesewas.`
+      );
+    }
+
+    const agentId = String(sub.agentId ?? '');
+    const zoneId = String(sub.zoneId ?? '');
+    const agentSnap = await tx.get(db.collection('agents').doc(agentId));
+    const agent = agentSnap.data() ?? {};
+    const resolvedSupervisorId = String(sub.supervisorId ?? agent.supervisorId ?? '');
+    const resolvedAgentUserId = String(sub.agentUserId ?? agent.userId ?? '');
+
+    if (!ctx.isAdmin) {
+      if (!ctx.zoneIds.includes(zoneId)) {
+        throw new HttpsError('permission-denied', 'Subscription is outside your assigned zones.');
+      }
+      if (ctx.roleId === 'supervisor' && resolvedSupervisorId !== ctx.uid) {
+        throw new HttpsError('permission-denied', 'Subscription is not assigned to you as supervisor.');
+      }
+      if (ctx.roleId === 'agent' && resolvedAgentUserId !== ctx.uid) {
+        throw new HttpsError('permission-denied', 'Subscription is not assigned to your agent account.');
+      }
+    }
+
+    const expectedMinor = Number(sub.expectedAmountMinor ?? 0);
+    const currentPaidMinor = Number(sub.paidAmountMinor ?? 0);
+    const nextPaidMinor = currentPaidMinor + amountMinor;
+    const nextOutstandingMinor = Math.max(0, expectedMinor - nextPaidMinor);
+    const nextStatus =
+      nextOutstandingMinor === 0 && expectedMinor > 0 ? 'Completed' : String(sub.status ?? 'Active');
+    const nextVersion = Number(sub.version ?? 1) + 1;
+
+    const paymentId = makeServerDocId('PAY');
+    const now = FieldValue.serverTimestamp();
+
+    tx.set(db.collection('bit_payments').doc(paymentId), {
+      subscriptionId,
+      subscriptionRef: String(sub.subscriptionRef ?? ''),
+      agentId,
+      ...(resolvedAgentUserId ? { agentUserId: resolvedAgentUserId } : {}),
+      zoneId,
+      ...(resolvedSupervisorId ? { supervisorId: resolvedSupervisorId } : {}),
+      amountMinor,
+      paymentDate,
+      paymentMethod,
+      receiptRef: cleanReceipt,
+      ...(cleanNotes ? { notes: cleanNotes } : {}),
+      idempotencyKey: cleanKey,
+      recordStatus: 'active',
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: ctx.uid,
+      updatedBy: ctx.uid,
+    });
+
+    tx.update(subRef, {
+      paidAmountMinor: nextPaidMinor,
+      outstandingBalanceMinor: nextOutstandingMinor,
+      status: nextStatus,
+      version: nextVersion,
+      updatedAt: now,
+      updatedBy: ctx.uid,
+    });
+
+    const auditRef = db.collection('audit_logs').doc(makeServerDocId('AUD'));
+    tx.set(auditRef, {
+      userId: ctx.uid,
+      userEmail: ctx.email,
+      userRole: ctx.roleId,
+      action: 'RECORD_BIT_PAYMENT',
+      recordType: 'bit_payments',
+      recordRef: String(sub.subscriptionRef ?? paymentId),
+      summary: `Recorded bit payment of ${amountMinor} pesewas (${paymentMethod}) on ${String(sub.subscriptionRef ?? subscriptionId)}.`,
+      afterSummary: `paid=${nextPaidMinor}, outstanding=${nextOutstandingMinor}, status=${nextStatus}`,
+      createdAt: now,
+      createdBy: ctx.uid,
+    });
+
+    return {
+      paymentId,
+      paidAmountMinor: nextPaidMinor,
+      outstandingBalanceMinor: nextOutstandingMinor,
+      status: nextStatus,
+      version: nextVersion,
+    };
+  });
+
+  return result;
+});
+
+/**
+ * Transactional Bit Change review workflow ('approve' | 'reject' | 'reverse').
+ * Prevents Supervisor self-approval, enforces zone/ownership and dynamic role
+ * permissions, archives immutable bit_previous_history, and updates subscription
+ * balances safely.
+ */
+export const reviewBitChange = onCall({ cors: true }, async (request) => {
+  const ctx = await getCallerContext(request.auth);
+  if (ctx.roleId === 'accountant' || ctx.roleId === 'agent') {
+    throw new HttpsError('permission-denied', 'Insufficient role privileges to review bit changes.');
+  }
+
+  const { changeId, decision, reason } = (request.data ?? {}) as {
+    changeId?: string;
+    decision?: 'approve' | 'reject' | 'reverse';
+    reason?: string;
+  };
+
+  if (!changeId || !VALID_ID_RE.test(changeId)) {
+    throw new HttpsError('invalid-argument', 'Valid changeId is required.');
+  }
+  if (decision !== 'approve' && decision !== 'reject' && decision !== 'reverse') {
+    throw new HttpsError('invalid-argument', 'Decision must be approve, reject, or reverse.');
+  }
+
+  const requiredAction =
+    decision === 'approve' ? 'approve' : decision === 'reject' ? 'reject' : 'restore';
+  await assertRolePermission(ctx, 'bit_changes', requiredAction);
+
+  const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
+  if ((decision === 'reject' || decision === 'reverse') && cleanReason.length < 3) {
+    throw new HttpsError('invalid-argument', 'A reason of at least 3 characters is required.');
+  }
+
+  const result = await db.runTransaction(async (tx) => {
+    const changeRef = db.collection('bit_changes').doc(changeId);
+    const changeSnap = await tx.get(changeRef);
+    if (!changeSnap.exists) {
+      throw new HttpsError('not-found', 'Bit change request not found.');
+    }
+    const change = changeSnap.data() ?? {};
+    if (change.recordStatus !== 'active') {
+      throw new HttpsError('failed-precondition', 'Bit change record is deleted.');
+    }
+
+    const subId = String(change.subscriptionId ?? '');
+    const subRef = db.collection('bit_subscriptions').doc(subId);
+    const subSnap = await tx.get(subRef);
+    if (!subSnap.exists) {
+      throw new HttpsError('not-found', 'Referenced bit subscription not found.');
+    }
+    const sub = subSnap.data() ?? {};
+
+    if (!ctx.isAdmin) {
+      if (!ctx.zoneIds.includes(String(change.zoneId ?? ''))) {
+        throw new HttpsError('permission-denied', 'Bit change is outside your assigned zones.');
+      }
+      if (String(change.supervisorId ?? '') !== ctx.uid) {
+        throw new HttpsError('permission-denied', 'Bit change is not assigned to you as supervisor.');
+      }
+      if (String(change.createdBy ?? '') === ctx.uid || String(change.agentUserId ?? '') === ctx.uid) {
+        throw new HttpsError('permission-denied', 'Supervisors cannot approve or review their own requests.');
+      }
+    }
+
+    const now = FieldValue.serverTimestamp();
+    const nowIso = new Date().toISOString();
+    const nextChangeVersion = Number(change.version ?? 1) + 1;
+
+    if (decision === 'reject') {
+      if (change.approvalStatus !== 'Pending') {
+        throw new HttpsError('failed-precondition', 'Only Pending changes can be rejected.');
+      }
+      tx.update(changeRef, {
+        approvalStatus: 'Rejected',
+        reviewedBy: ctx.uid,
+        reviewedAt: nowIso,
+        rejectionReason: cleanReason,
+        version: nextChangeVersion,
+        updatedAt: now,
+        updatedBy: ctx.uid,
+      });
+
+      tx.set(db.collection('audit_logs').doc(makeServerDocId('AUD')), {
+        userId: ctx.uid,
+        userEmail: ctx.email,
+        userRole: ctx.roleId,
+        action: 'REJECT_BIT_CHANGE',
+        recordType: 'bit_changes',
+        recordRef: String(change.changeRef ?? changeId),
+        summary: `Rejected bit change ${String(change.changeRef ?? changeId)}. Reason: ${cleanReason}`,
+        createdAt: now,
+        createdBy: ctx.uid,
+      });
+
+      return { ok: true, approvalStatus: 'Rejected' };
+    }
+
+    if (decision === 'approve' && change.approvalStatus !== 'Pending') {
+      throw new HttpsError('failed-precondition', 'Only Pending changes can be approved.');
+    }
+    if (decision === 'reverse' && change.approvalStatus !== 'Approved') {
+      throw new HttpsError('failed-precondition', 'Only Approved changes can be reversed.');
+    }
+
+    const targetDetails = (
+      decision === 'approve' ? change.newDetails : change.previousDetails
+    ) as Record<string, unknown>;
+
+    const targetAgentId = String(targetDetails?.agentId ?? sub.agentId ?? '');
+    const targetZoneId = String(targetDetails?.zoneId ?? sub.zoneId ?? '');
+    const targetPlanName = String(targetDetails?.planName ?? sub.planName ?? '').trim().slice(0, 80);
+    const targetStatus = String(targetDetails?.status ?? sub.status ?? 'Active');
+    const targetExpectedMinor = Number(targetDetails?.expectedAmountMinor ?? sub.expectedAmountMinor ?? 0);
+
+    if (!VALID_ID_RE.test(targetAgentId) || !VALID_ID_RE.test(targetZoneId)) {
+      throw new HttpsError('invalid-argument', 'Target agentId or zoneId is invalid.');
+    }
+    if (!Number.isInteger(targetExpectedMinor) || targetExpectedMinor < 0) {
+      throw new HttpsError('invalid-argument', 'Target expectedAmountMinor must be a non-negative integer.');
+    }
+    if (!VALID_SUB_STATUSES.has(targetStatus)) {
+      throw new HttpsError('invalid-argument', 'Target subscription status is invalid.');
+    }
+
+    const [targetAgentSnap, targetZoneSnap] = await Promise.all([
+      tx.get(db.collection('agents').doc(targetAgentId)),
+      tx.get(db.collection('zones').doc(targetZoneId)),
+    ]);
+
+    if (!targetAgentSnap.exists || targetAgentSnap.data()?.recordStatus !== 'active') {
+      throw new HttpsError('failed-precondition', 'Target agent does not exist or is inactive.');
+    }
+    if (!targetZoneSnap.exists || targetZoneSnap.data()?.recordStatus !== 'active') {
+      throw new HttpsError('failed-precondition', 'Target zone does not exist or is inactive.');
+    }
+
+    const targetAgent = targetAgentSnap.data() ?? {};
+    if (String(targetAgent.zoneId ?? '') !== targetZoneId) {
+      throw new HttpsError('failed-precondition', 'Target agent does not belong to target zone.');
+    }
+
+    const resolvedAgentUserId = String(targetAgent.userId ?? '');
+    const resolvedSupervisorId = String(targetAgent.supervisorId ?? '');
+    const paidMinor = Number(sub.paidAmountMinor ?? 0);
+    const nextOutstandingMinor = Math.max(0, targetExpectedMinor - paidMinor);
+
+    if (decision === 'approve') {
+      tx.set(db.collection('bit_previous_history').doc(makeServerDocId('BPH')), {
+        subscriptionId: sub.id ?? subId,
+        changeId,
+        zoneId: String(sub.zoneId ?? ''),
+        snapshot: {
+          planName: sub.planName ?? '',
+          expectedAmountMinor: Number(sub.expectedAmountMinor ?? 0),
+          paidAmountMinor: paidMinor,
+          outstandingBalanceMinor: Number(sub.outstandingBalanceMinor ?? 0),
+          agentId: sub.agentId ?? '',
+          zoneId: sub.zoneId ?? '',
+          status: sub.status ?? 'Active',
+        },
+        recordedBy: ctx.uid,
+        createdAt: now,
+        createdBy: ctx.uid,
+      });
+    }
+
+    tx.update(subRef, {
+      planName: targetPlanName,
+      expectedAmountMinor: targetExpectedMinor,
+      outstandingBalanceMinor: nextOutstandingMinor,
+      agentId: targetAgentId,
+      agentUserId: resolvedAgentUserId,
+      zoneId: targetZoneId,
+      supervisorId: resolvedSupervisorId,
+      status: targetStatus,
+      version: Number(sub.version ?? 1) + 1,
+      updatedAt: now,
+      updatedBy: ctx.uid,
+    });
+
+    if (decision === 'approve') {
+      tx.update(changeRef, {
+        approvalStatus: 'Approved',
+        reviewedBy: ctx.uid,
+        reviewedAt: nowIso,
+        version: nextChangeVersion,
+        updatedAt: now,
+        updatedBy: ctx.uid,
+      });
+    } else {
+      tx.update(changeRef, {
+        approvalStatus: 'Reversed',
+        reversalReason: cleanReason,
+        reversedBy: ctx.uid,
+        reversedAt: nowIso,
+        version: nextChangeVersion,
+        updatedAt: now,
+        updatedBy: ctx.uid,
+      });
+    }
+
+    tx.set(db.collection('audit_logs').doc(makeServerDocId('AUD')), {
+      userId: ctx.uid,
+      userEmail: ctx.email,
+      userRole: ctx.roleId,
+      action: decision === 'approve' ? 'APPROVE_BIT_CHANGE' : 'REVERSE_BIT_CHANGE',
+      recordType: 'bit_changes',
+      recordRef: String(change.changeRef ?? changeId),
+      summary:
+        decision === 'approve'
+          ? `Approved bit change ${String(change.changeRef ?? changeId)} on ${String(change.subscriptionRef ?? subId)} and archived prior snapshot.`
+          : `Reversed approved bit change ${String(change.changeRef ?? changeId)}. Reason: ${cleanReason}`,
+      beforeSummary: JSON.stringify(change.previousDetails ?? {}),
+      afterSummary: JSON.stringify(change.newDetails ?? {}),
+      createdAt: now,
+      createdBy: ctx.uid,
+    });
+
+    return {
+      ok: true,
+      approvalStatus: decision === 'approve' ? 'Approved' : 'Reversed',
+    };
+  });
+
+  return result;
+});
+
+/**
+ * Scheduled daily operational snapshot backup at 02:00 UTC when configured.
+ */
+export const scheduledDailyBackup = onSchedule('every day 02:00', async () => {
+  const settingsSnap = await db.collection('settings').doc('system').get();
+  if (!settingsSnap.exists) return;
+  const settingsData = settingsSnap.data() ?? {};
+  if (settingsData.backupSchedule !== 'Daily') return;
+
+  const collections = [
+    'zones',
+    'agents',
+    'supervisor_assignments',
+    'daily_reports',
+    'bit_subscriptions',
+    'bit_payments',
+    'bit_changes',
+    'bit_previous_history',
+  ];
+
+  const payload: Record<string, unknown[]> = {};
+  const recordCounts: Record<string, number> = {};
+  let totalRecords = 0;
+
+  for (const col of collections) {
+    const snap = await db.collection(col).get();
+    payload[col] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    recordCounts[col] = payload[col].length;
+    totalRecords += payload[col].length;
+  }
+
+  const hash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex')
+    .slice(0, 16);
+  const backupRef = `BKP-AUTO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
+
+  await db.collection('backup_history').add({
+    backupRef,
+    backupType: 'Scheduled',
+    checksum: `SHA256-${hash}-${totalRecords}`,
+    totalRecords,
+    recordCounts,
+    payload,
+    status: 'Verified',
+    createdAt: FieldValue.serverTimestamp(),
+    createdBy: 'system-scheduler',
+  });
+});

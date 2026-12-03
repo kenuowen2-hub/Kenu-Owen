@@ -1,0 +1,25 @@
+appId: com.dars.reporting2
+productName: DARS 2.0
+copyright: Copyright © 2026 DARS Financial Operations
+directories:
+  output: release
+  buildResources: electron/assets
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: DARS-2.0-Setup-${version}.exe
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+# Auto-update provider: electron-updater 'generic' HTTP/HTTPS feed (latest.yml + DARS-2.0-Setup-<version>.exe).
+# Set DARS_UPDATE_FEED_URL at runtime (or configure publish.url here once your HTTPS release server is deployed).

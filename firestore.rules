@@ -1,0 +1,1457 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Security & Validation Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      let s = id;
+      return s is string && s.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    // Bootstrap privilege applies ONLY before /system_metadata/bootstrap exists.
+    function isBootstrappedAdmin() {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'kenuowen2@gmail.com' &&
+        !exists(/databases/$(database)/documents/system_metadata/bootstrap);
+    }
+
+    function userDocExists() {
+      return request.auth != null && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isUserActiveDoc(u) {
+      return u.isActive && u.recordStatus == 'active';
+    }
+
+    function isVerifiedActiveProfile() {
+      let p = /databases/$(database)/documents/users/$(request.auth.uid);
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        exists(p) &&
+        isUserActiveDoc(get(p).data);
+    }
+
+    function isUserActiveWithRole(u, roleName) {
+      return u.isActive == true && u.recordStatus == 'active' && u.roleId == roleName;
+    }
+
+    function isVerifiedRole(roleName) {
+      return request.auth != null &&
+        request.auth.token.email_verified == true &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        isUserActiveWithRole(userDoc(), roleName);
+    }
+
+    function isActiveUser() {
+      return isBootstrappedAdmin() || isVerifiedActiveProfile();
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || isVerifiedRole('administrator');
+    }
+
+    function isSupervisor() {
+      return isVerifiedRole('supervisor');
+    }
+
+    function isAgent() {
+      return isVerifiedRole('agent');
+    }
+
+    function isAccountant() {
+      return isVerifiedRole('accountant');
+    }
+
+    function isStaffWriter() {
+      return isAdmin() || isSupervisor() || isAgent();
+    }
+
+    function roleAllows(r, moduleKey, action) {
+      let role = r;
+      return role.recordStatus == 'active' &&
+        role.permissions.get(moduleKey, {}).get(action, false) == true;
+    }
+
+    function hasRolePermissionForUser(u, moduleKey, action) {
+      return u.roleId == 'administrator' ||
+        roleAllows(get(/databases/$(database)/documents/roles/$(u.roleId)).data, moduleKey, action);
+    }
+
+    function isVerifiedActiveRoleAllowed(u, moduleKey, action) {
+      return isUserActiveDoc(u) && hasRolePermissionForUser(u, moduleKey, action);
+    }
+
+    function hasRolePermission(moduleKey, action) {
+      return isEmailVerified() && (
+        (request.auth.token.email == 'kenuowen2@gmail.com' &&
+          !exists(/databases/$(database)/documents/system_metadata/bootstrap)) ||
+        isVerifiedActiveRoleAllowed(userDoc(), moduleKey, action)
+      );
+    }
+
+    function userHasZone(u, zoneId) {
+      return zoneId in u.get('zoneIds', []);
+    }
+
+    function isInUserZone(zoneId) {
+      return isAdmin() || (isVerifiedActiveProfile() && userHasZone(userDoc(), zoneId));
+    }
+
+    function zoneDocActive(z) {
+      let doc = z;
+      return doc.recordStatus == 'active' && doc.isActive == true;
+    }
+
+    function zoneExistsAndActive(zoneId) {
+      let p = /databases/$(database)/documents/zones/$(zoneId);
+      return exists(p) && zoneDocActive(get(p).data);
+    }
+
+    function agentDoc(agentId) {
+      return get(/databases/$(database)/documents/agents/$(agentId)).data;
+    }
+
+    function agentDocActive(a) {
+      let doc = a;
+      return doc.recordStatus == 'active' && doc.employmentStatus == 'Active';
+    }
+
+    function matchesAgentDoc(a, data) {
+      return agentDocActive(a) &&
+        a.zoneId == data.zoneId &&
+        (a.get('supervisorId', '') == '' || data.get('supervisorId', '') == a.supervisorId) &&
+        (a.get('userId', '') == '' || data.get('agentUserId', '') == a.userId);
+    }
+
+    function agentMatchesOperationalRecord(data) {
+      let d = data;
+      let aPath = /databases/$(database)/documents/agents/$(d.agentId);
+      return zoneExistsAndActive(d.zoneId) &&
+        exists(aPath) &&
+        matchesAgentDoc(get(aPath).data, d);
+    }
+
+    function callerOwnsAgent(u, a, zoneId) {
+      return userHasZone(u, zoneId) && (
+        (u.roleId == 'supervisor' && a.get('supervisorId', '') == request.auth.uid) ||
+        (u.roleId == 'agent' && a.get('userId', '') == request.auth.uid)
+      );
+    }
+
+    function callerOwnsOperationalCreate(data) {
+      let d = data;
+      let u = userDoc();
+      return isBootstrappedAdmin() ||
+        u.roleId == 'administrator' ||
+        callerOwnsAgent(u, agentDoc(d.agentId), d.zoneId);
+    }
+
+    function canReadZoneDoc(u, zoneId) {
+      let doc = u;
+      return hasRolePermissionForUser(doc, 'zones', 'view') && (
+        doc.roleId in ['administrator', 'accountant'] ||
+        (existing().recordStatus == 'active' && userHasZone(doc, zoneId))
+      );
+    }
+
+    function canReadAgentDoc(u) {
+      let doc = u;
+      let ex = existing();
+      return hasRolePermissionForUser(doc, 'agents', 'view') && (
+        doc.roleId in ['administrator', 'accountant'] ||
+        (doc.roleId == 'supervisor' && ex.supervisorId == request.auth.uid && userHasZone(doc, ex.zoneId)) ||
+        (doc.roleId == 'agent' && ex.userId == request.auth.uid)
+      );
+    }
+
+    function canReadOperationalDoc(u, moduleKey) {
+      let doc = u;
+      let ex = existing();
+      return hasRolePermissionForUser(doc, moduleKey, 'view') && (
+        doc.roleId in ['administrator', 'accountant'] ||
+        (doc.roleId == 'supervisor' && ex.supervisorId == request.auth.uid && userHasZone(doc, ex.zoneId)) ||
+        (doc.roleId == 'agent' && ex.agentUserId == request.auth.uid)
+      );
+    }
+
+    function hasValidTimestampsOnCreate(data) {
+      let d = data;
+      return d.createdAt == request.time && d.updatedAt == request.time;
+    }
+
+    function hasValidTimestampsOnUpdate(data) {
+      let d = data;
+      let ex = existing();
+      return d.createdAt == ex.createdAt &&
+        d.createdBy == ex.createdBy &&
+        d.updatedAt == request.time;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      let s = val;
+      return s is string && s.size() >= minLen && s.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, maxLen) {
+      let v = data.get(field, '');
+      return v is string && v.size() <= maxLen;
+    }
+
+    function isNonNegInt(val) {
+      let n = val;
+      return n is int && n >= 0;
+    }
+
+    function modWriteFree(m) {
+      return m.diff({
+        'create': false, 'edit': false, 'delete': false,
+        'approve': false, 'reject': false, 'restore': false, 'manageSettings': false
+      }).changedKeys().size() == 0;
+    }
+
+    function moduleHasNoWriteActions(perms, modKey) {
+      return modWriteFree(perms.get(modKey, {}));
+    }
+
+    function isAccountantReadOnlyPermissions(perms) {
+      let p = perms;
+      return p is map &&
+        p.keys().hasOnly([
+          'dashboard', 'daily_reports', 'bit_subscriptions', 'bit_changes',
+          'agents', 'zones', 'supervisors', 'users', 'roles', 'reporting',
+          'audit_logs', 'data_management', 'excel_sync', 'settings'
+        ]) &&
+        moduleHasNoWriteActions(p, 'dashboard') &&
+        moduleHasNoWriteActions(p, 'daily_reports') &&
+        moduleHasNoWriteActions(p, 'bit_subscriptions') &&
+        moduleHasNoWriteActions(p, 'bit_changes') &&
+        moduleHasNoWriteActions(p, 'agents') &&
+        moduleHasNoWriteActions(p, 'zones') &&
+        moduleHasNoWriteActions(p, 'supervisors') &&
+        moduleHasNoWriteActions(p, 'users') &&
+        moduleHasNoWriteActions(p, 'roles') &&
+        moduleHasNoWriteActions(p, 'reporting') &&
+        moduleHasNoWriteActions(p, 'audit_logs') &&
+        moduleHasNoWriteActions(p, 'data_management') &&
+        moduleHasNoWriteActions(p, 'excel_sync') &&
+        moduleHasNoWriteActions(p, 'settings');
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Strict Keys, Types, Bounds, No Ghost Fields)
+    // -------------------------------------------------------------------------
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'username', 'usernameLower', 'email', 'fullName',
+          'roleId', 'isActive', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'username', 'usernameLower', 'email', 'fullName',
+          'roleId', 'zoneIds', 'agentId', 'supervisorId', 'isActive',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.uid) &&
+        isBoundedString(data.username, 3, 48) &&
+        data.username.matches('^[a-zA-Z0-9_.-]+$') &&
+        isBoundedString(data.usernameLower, 3, 48) &&
+        data.usernameLower.matches('^[a-z0-9_.-]+$') &&
+        isBoundedString(data.email, 3, 160) &&
+        isBoundedString(data.fullName, 1, 120) &&
+        data.roleId in ['administrator', 'supervisor', 'agent', 'accountant'] &&
+        (!( 'zoneIds' in data ) || (
+          data.zoneIds is list &&
+          data.zoneIds.size() <= 50 &&
+          (data.zoneIds.size() == 0 || data.zoneIds[0] is string)
+        )) &&
+        isOptionalBoundedString(data, 'agentId', 128) &&
+        isOptionalBoundedString(data, 'supervisorId', 128) &&
+        data.isActive is bool &&
+        data.recordStatus in ['active', 'deleted'] &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidRoleDefinition(data) {
+      let d = data;
+      return d.keys().hasAll([
+          'id', 'name', 'permissions', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        d.keys().hasOnly([
+          'id', 'name', 'description', 'permissions', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        d.id in ['administrator', 'supervisor', 'agent', 'accountant'] &&
+        isBoundedString(d.name, 1, 64) &&
+        isOptionalBoundedString(d, 'description', 300) &&
+        d.permissions is map &&
+        d.recordStatus in ['active', 'deleted'] &&
+        d.version is int && d.version >= 1 &&
+        isBoundedString(d.createdBy, 1, 128) &&
+        isBoundedString(d.updatedBy, 1, 128);
+    }
+
+    function isValidPermissionPolicy(data) {
+      return data.keys().hasAll([
+          'moduleKey', 'label', 'actions', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'moduleKey', 'label', 'actions', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isBoundedString(data.moduleKey, 1, 64) &&
+        data.moduleKey.matches('^[a-z0-9_]+$') &&
+        isBoundedString(data.label, 1, 100) &&
+        data.actions is map &&
+        data.recordStatus in ['active', 'deleted'] &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidZone(data) {
+      return data.keys().hasAll([
+          'code', 'name', 'isActive', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'name', 'region', 'description', 'supervisorIds',
+          'isActive', 'recordStatus', 'deletedAt', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isBoundedString(data.code, 2, 24) &&
+        data.code.matches('^[A-Z0-9_\\-]+$') &&
+        isBoundedString(data.name, 2, 100) &&
+        isOptionalBoundedString(data, 'region', 100) &&
+        isOptionalBoundedString(data, 'description', 500) &&
+        (!( 'supervisorIds' in data ) || (
+          data.supervisorIds is list &&
+          data.supervisorIds.size() <= 20 &&
+          (data.supervisorIds.size() == 0 || data.supervisorIds[0] is string)
+        )) &&
+        data.isActive is bool &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidAgent(data) {
+      return data.keys().hasAll([
+          'agentCode', 'fullName', 'zoneId', 'employmentStatus',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'agentCode', 'fullName', 'username', 'userId', 'phone',
+          'zoneId', 'supervisorId', 'employmentStatus', 'recordStatus', 'deletedAt',
+          'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isBoundedString(data.agentCode, 2, 32) &&
+        data.agentCode.matches('^[A-Z0-9_\\-]+$') &&
+        isBoundedString(data.fullName, 2, 120) &&
+        isOptionalBoundedString(data, 'username', 48) &&
+        isOptionalBoundedString(data, 'userId', 128) &&
+        isOptionalBoundedString(data, 'phone', 32) &&
+        isValidId(data.zoneId) &&
+        isOptionalBoundedString(data, 'supervisorId', 128) &&
+        data.employmentStatus in ['Active', 'Suspended', 'Inactive'] &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidSupervisorAssignment(data) {
+      return data.keys().hasAll([
+          'supervisorId', 'agentId', 'zoneId', 'effectiveFrom', 'status',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'supervisorId', 'agentId', 'zoneId', 'effectiveFrom', 'effectiveTo',
+          'status', 'notes', 'recordStatus', 'deletedAt', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.supervisorId) &&
+        isValidId(data.agentId) &&
+        isValidId(data.zoneId) &&
+        isBoundedString(data.effectiveFrom, 4, 40) &&
+        isOptionalBoundedString(data, 'effectiveTo', 40) &&
+        data.status in ['Active', 'Ended'] &&
+        isOptionalBoundedString(data, 'notes', 500) &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidDailyReport(data) {
+      let d = data;
+      return d.keys().hasOnly([
+          'reportCode', 'reportingDate', 'agentId', 'agentName', 'agentUserId',
+          'zoneId', 'zoneName', 'supervisorId',
+          'amountCollectedMinor', 'newCustomersCount', 'subscribersCount',
+          'loanApplicantsCount', 'loanApplicantsAmountMinor', 'savingsAccountsCount',
+          'fixedDepositsCount', 'totalWithdrawalsMinor', 'notes', 'submittedAt',
+          'status', 'rejectionReason', 'approvedBy', 'approvedAt',
+          'rejectedBy', 'rejectedAt', 'idempotencyKey', 'recordStatus', 'deletedAt',
+          'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        d.reportCode.matches('^[A-Z0-9_\\-]{3,64}$') &&
+        d.reportingDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        isValidId(d.agentId) &&
+        d.agentName.matches('^[\\s\\S]{1,120}$') &&
+        d.get('agentUserId', '').matches('^[\\s\\S]{0,128}$') &&
+        isValidId(d.zoneId) &&
+        d.zoneName.matches('^[\\s\\S]{1,120}$') &&
+        d.get('supervisorId', '').matches('^[\\s\\S]{0,128}$') &&
+        isNonNegInt(d.amountCollectedMinor) &&
+        isNonNegInt(d.newCustomersCount) &&
+        isNonNegInt(d.subscribersCount) &&
+        isNonNegInt(d.loanApplicantsCount) &&
+        isNonNegInt(d.loanApplicantsAmountMinor) &&
+        isNonNegInt(d.savingsAccountsCount) &&
+        isNonNegInt(d.fixedDepositsCount) &&
+        isNonNegInt(d.totalWithdrawalsMinor) &&
+        isOptionalBoundedString(d, 'notes', 2000) &&
+        d.get('submittedAt', '').matches('^[\\s\\S]{0,64}$') &&
+        d.status in ['Draft', 'Submitted', 'Pending Approval', 'Approved', 'Rejected', 'Archived'] &&
+        d.get('rejectionReason', '').matches('^[\\s\\S]{0,500}$') &&
+        d.get('approvedBy', '').matches('^[\\s\\S]{0,128}$') &&
+        d.get('approvedAt', '').matches('^[\\s\\S]{0,64}$') &&
+        d.get('rejectedBy', '').matches('^[\\s\\S]{0,128}$') &&
+        d.get('rejectedAt', '').matches('^[\\s\\S]{0,64}$') &&
+        d.idempotencyKey.matches('^[a-zA-Z0-9_:\\-]{3,160}$') &&
+        d.recordStatus in ['active', 'deleted'] &&
+        d.get('deletedAt', '').matches('^[\\s\\S]{0,64}$') &&
+        d.version is int && d.version >= 1 &&
+        d.createdBy is string &&
+        d.updatedBy is string;
+    }
+
+    function canEditOwnDailyReport(u) {
+      let doc = u;
+      let ex = existing();
+      let inc = incoming();
+      return roleAllows(get(/databases/$(database)/documents/roles/$(doc.roleId)).data, 'daily_reports', 'edit') &&
+        (
+          (doc.roleId == 'agent' && ex.agentUserId == request.auth.uid) ||
+          (doc.roleId == 'supervisor' && ex.supervisorId == request.auth.uid && ex.createdBy == request.auth.uid)
+        ) &&
+        ex.status in ['Draft', 'Rejected'] &&
+        inc.status in ['Draft', 'Submitted', 'Pending Approval'] &&
+        inc.diff(ex).affectedKeys().hasOnly([
+          'amountCollectedMinor', 'newCustomersCount', 'subscribersCount',
+          'loanApplicantsCount', 'loanApplicantsAmountMinor', 'savingsAccountsCount',
+          'fixedDepositsCount', 'totalWithdrawalsMinor', 'notes', 'submittedAt',
+          'status', 'version', 'updatedAt', 'updatedBy'
+        ]);
+    }
+
+    function canCreateDailyReportRole(data) {
+      let d = data;
+      let u = userDoc();
+      return isBootstrappedAdmin() || (
+        hasRolePermissionForUser(u, 'daily_reports', 'create') &&
+        (u.roleId == 'administrator' || d.status in ['Draft', 'Submitted', 'Pending Approval'])
+      );
+    }
+
+    function isValidBitSubscription(data) {
+      let d = data;
+      return d.keys().hasOnly([
+          'subscriptionRef', 'subscriberName', 'subscriberPhone', 'subscriberAddress',
+          'agentId', 'agentUserId', 'zoneId', 'supervisorId', 'subscriptionDate', 'planName',
+          'expectedAmountMinor', 'paidAmountMinor', 'outstandingBalanceMinor',
+          'paymentFrequency', 'status', 'notes', 'idempotencyKey', 'recordStatus',
+          'deletedAt', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        d.subscriptionRef.matches('^[A-Z0-9_\\-]{3,64}$') &&
+        d.subscriberName.matches('^[\\s\\S]{2,120}$') &&
+        d.get('subscriberPhone', '').matches('^[\\s\\S]{0,32}$') &&
+        d.get('subscriberAddress', '').matches('^[\\s\\S]{0,300}$') &&
+        isValidId(d.agentId) &&
+        d.get('agentUserId', '').matches('^[\\s\\S]{0,128}$') &&
+        isValidId(d.zoneId) &&
+        d.get('supervisorId', '').matches('^[\\s\\S]{0,128}$') &&
+        d.subscriptionDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        d.planName.matches('^[\\s\\S]{1,80}$') &&
+        isNonNegInt(d.expectedAmountMinor) &&
+        isNonNegInt(d.paidAmountMinor) &&
+        isNonNegInt(d.outstandingBalanceMinor) &&
+        d.paymentFrequency in ['Daily', 'Weekly', 'Monthly', 'Custom'] &&
+        d.status in ['Active', 'Completed', 'Defaulted', 'Suspended', 'Cancelled'] &&
+        isOptionalBoundedString(d, 'notes', 1000) &&
+        d.idempotencyKey.matches('^[\\s\\S]{3,160}$') &&
+        d.recordStatus in ['active', 'deleted'] &&
+        d.get('deletedAt', '').matches('^[\\s\\S]{0,64}$') &&
+        d.version is int && d.version >= 1 &&
+        d.createdBy.matches('^[\\s\\S]{1,128}$') &&
+        d.updatedBy.matches('^[\\s\\S]{1,128}$');
+    }
+
+    function isValidBitPayment(data) {
+      return data.keys().hasAll([
+          'subscriptionId', 'subscriptionRef', 'agentId', 'zoneId',
+          'amountMinor', 'paymentDate', 'paymentMethod', 'idempotencyKey',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriptionId', 'subscriptionRef', 'agentId', 'agentUserId', 'zoneId',
+          'supervisorId', 'amountMinor', 'paymentDate', 'paymentMethod', 'receiptRef',
+          'notes', 'idempotencyKey', 'recordStatus', 'deletedAt', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.subscriptionId) &&
+        isBoundedString(data.subscriptionRef, 3, 64) &&
+        isValidId(data.agentId) &&
+        isOptionalBoundedString(data, 'agentUserId', 128) &&
+        isValidId(data.zoneId) &&
+        isOptionalBoundedString(data, 'supervisorId', 128) &&
+        data.amountMinor is int && data.amountMinor > 0 &&
+        isBoundedString(data.paymentDate, 10, 10) &&
+        data.paymentDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.paymentMethod in ['Cash', 'Mobile Money', 'Bank Transfer', 'Other'] &&
+        isOptionalBoundedString(data, 'receiptRef', 64) &&
+        isOptionalBoundedString(data, 'notes', 500) &&
+        isBoundedString(data.idempotencyKey, 3, 160) &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidBitPage(data) {
+      return data.keys().hasAll([
+          'subscriptionId', 'pageNumber', 'agentId', 'zoneId', 'status',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriptionId', 'pageNumber', 'agentId', 'agentUserId', 'zoneId', 'supervisorId',
+          'status', 'recordStatus', 'deletedAt', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.subscriptionId) &&
+        data.pageNumber is int && data.pageNumber >= 1 &&
+        isValidId(data.agentId) &&
+        isOptionalBoundedString(data, 'agentUserId', 128) &&
+        isValidId(data.zoneId) &&
+        isOptionalBoundedString(data, 'supervisorId', 128) &&
+        data.status in ['Open', 'Completed', 'Voided'] &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidBitChange(data) {
+      return data.keys().hasAll([
+          'changeRef', 'subscriptionId', 'subscriptionRef', 'changeType',
+          'previousDetails', 'newDetails', 'reason', 'agentId', 'zoneId',
+          'requestDate', 'approvalStatus', 'idempotencyKey',
+          'recordStatus', 'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'changeRef', 'subscriptionId', 'subscriptionRef', 'changeType',
+          'previousDetails', 'newDetails', 'reason', 'agentId', 'agentUserId',
+          'zoneId', 'supervisorId', 'requestDate', 'approvalStatus',
+          'reviewedBy', 'reviewedAt', 'rejectionReason', 'reversalReason',
+          'reversedBy', 'reversedAt', 'idempotencyKey', 'recordStatus', 'deletedAt',
+          'version', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isBoundedString(data.changeRef, 3, 64) &&
+        data.changeRef.matches('^[A-Z0-9_\\-]+$') &&
+        isValidId(data.subscriptionId) &&
+        isBoundedString(data.subscriptionRef, 3, 64) &&
+        data.changeType in ['PlanAdjustment', 'AgentReassignment', 'ZoneTransfer', 'SubscriberCorrection', 'StatusUpdate'] &&
+        data.previousDetails is map &&
+        data.newDetails is map &&
+        isBoundedString(data.reason, 3, 1000) &&
+        isValidId(data.agentId) &&
+        isOptionalBoundedString(data, 'agentUserId', 128) &&
+        isValidId(data.zoneId) &&
+        isOptionalBoundedString(data, 'supervisorId', 128) &&
+        isBoundedString(data.requestDate, 10, 10) &&
+        data.requestDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.approvalStatus in ['Pending', 'Approved', 'Rejected', 'Reversed'] &&
+        isOptionalBoundedString(data, 'reviewedBy', 128) &&
+        isOptionalBoundedString(data, 'reviewedAt', 64) &&
+        isOptionalBoundedString(data, 'rejectionReason', 500) &&
+        isOptionalBoundedString(data, 'reversalReason', 500) &&
+        isOptionalBoundedString(data, 'reversedBy', 128) &&
+        isOptionalBoundedString(data, 'reversedAt', 64) &&
+        isBoundedString(data.idempotencyKey, 3, 160) &&
+        data.recordStatus in ['active', 'deleted'] &&
+        isOptionalBoundedString(data, 'deletedAt', 64) &&
+        data.version is int && data.version >= 1 &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidBitPreviousHistory(data) {
+      return data.keys().hasAll([
+          'subscriptionId', 'changeId', 'zoneId', 'snapshot', 'recordedBy', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'subscriptionId', 'changeId', 'zoneId', 'snapshot', 'recordedBy', 'createdAt', 'createdBy'
+        ]) &&
+        isValidId(data.subscriptionId) &&
+        isValidId(data.changeId) &&
+        isValidId(data.zoneId) &&
+        data.snapshot is map &&
+        isBoundedString(data.recordedBy, 1, 128) &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'userId', 'action', 'recordType', 'recordRef', 'summary', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'userEmail', 'userRole', 'action', 'recordType', 'recordRef',
+          'summary', 'beforeSummary', 'afterSummary', 'deviceMeta', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.userId, 1, 128) &&
+        isOptionalBoundedString(data, 'userEmail', 160) &&
+        isOptionalBoundedString(data, 'userRole', 64) &&
+        isBoundedString(data.action, 1, 80) &&
+        isBoundedString(data.recordType, 1, 64) &&
+        isBoundedString(data.recordRef, 1, 128) &&
+        isBoundedString(data.summary, 1, 600) &&
+        isOptionalBoundedString(data, 'beforeSummary', 1000) &&
+        isOptionalBoundedString(data, 'afterSummary', 1000) &&
+        isOptionalBoundedString(data, 'deviceMeta', 240) &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'title', 'message', 'category', 'isRead', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'recipientUid', 'targetRole', 'zoneId', 'title', 'message',
+          'category', 'isRead', 'createdAt', 'createdBy'
+        ]) &&
+        isOptionalBoundedString(data, 'recipientUid', 128) &&
+        isOptionalBoundedString(data, 'targetRole', 64) &&
+        isOptionalBoundedString(data, 'zoneId', 128) &&
+        isBoundedString(data.title, 1, 140) &&
+        isBoundedString(data.message, 1, 600) &&
+        data.category in ['approval', 'sync', 'system', 'security'] &&
+        data.isRead is bool &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidSystemSettings(data) {
+      return data.keys().hasAll([
+          'organizationName', 'currencyCode', 'defaultTheme', 'language',
+          'allowDuplicateDailyReports', 'requireLoanApplicantsAmount',
+          'bitMinPaymentMinor', 'bitDefaultCycleDays', 'backupSchedule',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'organizationName', 'organizationLogoUrl', 'currencyCode', 'defaultTheme',
+          'language', 'allowDuplicateDailyReports', 'requireLoanApplicantsAmount',
+          'bitMinPaymentMinor', 'bitDefaultCycleDays', 'backupSchedule',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        isBoundedString(data.organizationName, 1, 120) &&
+        isOptionalBoundedString(data, 'organizationLogoUrl', 400) &&
+        data.currencyCode == 'GHS' &&
+        data.defaultTheme in ['light', 'dark'] &&
+        data.language in ['en', 'fr', 'tw'] &&
+        data.allowDuplicateDailyReports is bool &&
+        data.requireLoanApplicantsAmount is bool &&
+        isNonNegInt(data.bitMinPaymentMinor) &&
+        data.bitDefaultCycleDays is int && data.bitDefaultCycleDays >= 1 &&
+        data.backupSchedule in ['Manual', 'Daily', 'Weekly'] &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidSystemMetadata(data) {
+      return data.keys().hasAll([
+          'initialized', 'schemaVersion', 'firstAdminUid', 'appVersion', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'initialized', 'schemaVersion', 'firstAdminUid', 'firstAdminEmail',
+          'appVersion', 'createdAt', 'updatedAt'
+        ]) &&
+        data.initialized is bool &&
+        isBoundedString(data.schemaVersion, 1, 32) &&
+        isBoundedString(data.firstAdminUid, 1, 128) &&
+        isOptionalBoundedString(data, 'firstAdminEmail', 160) &&
+        isBoundedString(data.appVersion, 1, 32);
+    }
+
+    function isValidBackupRecord(data) {
+      return data.keys().hasAll([
+          'backupRef', 'backupType', 'checksum', 'totalRecords',
+          'recordCounts', 'status', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'backupRef', 'backupType', 'checksum', 'totalRecords',
+          'recordCounts', 'payload', 'status', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.backupRef, 3, 64) &&
+        data.backupType in ['Manual', 'Scheduled', 'Pre-Destructive'] &&
+        isBoundedString(data.checksum, 8, 128) &&
+        isNonNegInt(data.totalRecords) &&
+        data.recordCounts is map &&
+        (!( 'payload' in data ) || data.payload is map) &&
+        data.status in ['Verified', 'Restored', 'Failed'] &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidSyncLog(data) {
+      return data.keys().hasAll([
+          'deviceId', 'platform', 'userId', 'attemptedCount', 'succeededCount',
+          'failedCount', 'conflictCount', 'status', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'deviceId', 'platform', 'userId', 'attemptedCount', 'succeededCount',
+          'failedCount', 'conflictCount', 'status', 'errorSummary', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.deviceId, 1, 128) &&
+        data.platform in ['web', 'desktop'] &&
+        isBoundedString(data.userId, 1, 128) &&
+        isNonNegInt(data.attemptedCount) &&
+        isNonNegInt(data.succeededCount) &&
+        isNonNegInt(data.failedCount) &&
+        isNonNegInt(data.conflictCount) &&
+        data.status in ['Success', 'Partial', 'Failed'] &&
+        isOptionalBoundedString(data, 'errorSummary', 500) &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    function isValidSyncConflict(data) {
+      return data.keys().hasAll([
+          'entityType', 'entityId', 'idempotencyKey', 'localVersion',
+          'serverVersion', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'entityType', 'entityId', 'idempotencyKey', 'localVersion', 'serverVersion',
+          'localPayload', 'serverPayload', 'status', 'zoneId',
+          'resolvedBy', 'resolvedAt', 'recordStatus', 'version',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isBoundedString(data.entityType, 1, 64) &&
+        isBoundedString(data.entityId, 1, 128) &&
+        isBoundedString(data.idempotencyKey, 1, 160) &&
+        isNonNegInt(data.localVersion) &&
+        isNonNegInt(data.serverVersion) &&
+        (!( 'localPayload' in data ) || data.localPayload is map) &&
+        (!( 'serverPayload' in data ) || data.serverPayload is map) &&
+        data.status in ['Open', 'ResolvedKeepServer', 'ResolvedUseLocal', 'ResolvedMerged'] &&
+        isOptionalBoundedString(data, 'zoneId', 128) &&
+        isOptionalBoundedString(data, 'resolvedBy', 128) &&
+        isOptionalBoundedString(data, 'resolvedAt', 64) &&
+        (!( 'recordStatus' in data ) || data.recordStatus in ['active', 'deleted']) &&
+        (!( 'version' in data ) || (data.version is int && data.version >= 1)) &&
+        isBoundedString(data.createdBy, 1, 128) &&
+        isBoundedString(data.updatedBy, 1, 128);
+    }
+
+    function isValidDeletedRecord(data) {
+      return data.keys().hasAll([
+          'entityType', 'originalCollection', 'originalId', 'recordRef',
+          'snapshot', 'status', 'deletedBy', 'deletedAt', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'entityType', 'originalCollection', 'originalId', 'recordRef',
+          'zoneId', 'snapshot', 'status', 'reason', 'deletedBy', 'deletedAt',
+          'restoredBy', 'restoredAt', 'createdAt', 'createdBy'
+        ]) &&
+        isBoundedString(data.entityType, 1, 64) &&
+        isBoundedString(data.originalCollection, 1, 64) &&
+        isBoundedString(data.originalId, 1, 128) &&
+        isBoundedString(data.recordRef, 1, 128) &&
+        isOptionalBoundedString(data, 'zoneId', 128) &&
+        data.snapshot is map &&
+        data.status in ['InRecycleBin', 'Restored', 'Purged'] &&
+        isOptionalBoundedString(data, 'reason', 400) &&
+        isBoundedString(data.deletedBy, 1, 128) &&
+        isBoundedString(data.deletedAt, 4, 64) &&
+        isOptionalBoundedString(data, 'restoredBy', 128) &&
+        isOptionalBoundedString(data, 'restoredAt', 64) &&
+        isBoundedString(data.createdBy, 1, 128);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(userId) &&
+        isEmailVerified() &&
+        isValidUserAccount(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().uid == userId &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        (
+          isAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().email == request.auth.token.email &&
+            incoming().roleId == 'agent' &&
+            incoming().isActive == false &&
+            incoming().recordStatus == 'active' &&
+            incoming().version == 1 &&
+            (!('zoneIds' in incoming()) || incoming().zoneIds.size() == 0) &&
+            (!('agentId' in incoming()) || incoming().agentId == '') &&
+            (!('supervisorId' in incoming()) || incoming().supervisorId == '')
+          )
+        );
+
+      allow update: if isValidId(userId) &&
+        isEmailVerified() &&
+        isValidUserAccount(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == existing().version + 1 &&
+        (
+          (
+            isAdmin() &&
+            (
+              request.auth.uid != userId ||
+              (
+                incoming().roleId == existing().roleId &&
+                incoming().isActive == existing().isActive &&
+                incoming().recordStatus == existing().recordStatus
+              )
+            )
+          ) ||
+          (
+            request.auth.uid == userId &&
+            isActiveUser() &&
+            incoming().email == existing().email &&
+            incoming().roleId == existing().roleId &&
+            incoming().isActive == existing().isActive &&
+            incoming().zoneIds == existing().zoneIds &&
+            incoming().recordStatus == existing().recordStatus &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName', 'username', 'usernameLower', 'updatedAt', 'updatedBy', 'version'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin() && request.auth.uid != userId;
+    }
+
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && isActiveUser();
+      allow list: if isActiveUser();
+      allow create: if isValidId(roleId) &&
+        isAdmin() &&
+        isValidRoleDefinition(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        (roleId != 'accountant' || isAccountantReadOnlyPermissions(incoming().permissions));
+      allow update: if isValidId(roleId) &&
+        isAdmin() &&
+        roleId != 'administrator' &&
+        isValidRoleDefinition(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        (roleId != 'accountant' || isAccountantReadOnlyPermissions(incoming().permissions));
+      allow delete: if isValidId(roleId) && isAdmin() && roleId != 'administrator';
+    }
+
+    match /permissions/{permissionId} {
+      allow get: if isValidId(permissionId) && isActiveUser();
+      allow list: if isActiveUser();
+      allow create: if isValidId(permissionId) &&
+        isAdmin() &&
+        isValidPermissionPolicy(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(permissionId) &&
+        isAdmin() &&
+        isValidPermissionPolicy(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(permissionId) && isAdmin();
+    }
+
+    match /zones/{zoneId} {
+      allow get: if isValidId(zoneId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadZoneDoc(userDoc(), zoneId))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('zones', 'view')) ||
+        (isVerifiedActiveProfile() && hasRolePermissionForUser(userDoc(), 'zones', 'view') && resource.data.recordStatus == 'active' && userHasZone(userDoc(), zoneId));
+      allow create: if isValidId(zoneId) &&
+        isAdmin() &&
+        isValidZone(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(zoneId) &&
+        isAdmin() &&
+        isValidZone(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(zoneId) && isAdmin();
+    }
+
+    match /agents/{agentId} {
+      allow get: if isValidId(agentId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadAgentDoc(userDoc()))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('agents', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('agents', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('agents', 'view') &&
+          resource.data.userId == request.auth.uid
+        );
+      allow create: if isValidId(agentId) &&
+        isStaffWriter() &&
+        hasRolePermission('agents', 'create') &&
+        isValidAgent(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        zoneExistsAndActive(incoming().zoneId) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == 1 &&
+        incoming().recordStatus == 'active' &&
+        (
+          isAdmin() ||
+          (
+            isSupervisor() &&
+            isInUserZone(incoming().zoneId) &&
+            incoming().supervisorId == request.auth.uid
+          )
+        );
+      allow update: if isValidId(agentId) &&
+        isStaffWriter() &&
+        hasRolePermission('agents', 'edit') &&
+        isValidAgent(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == existing().version + 1 &&
+        (
+          isAdmin() ||
+          (
+            isSupervisor() &&
+            existing().supervisorId == request.auth.uid &&
+            isInUserZone(existing().zoneId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'phone', 'employmentStatus', 'updatedAt', 'updatedBy', 'version'
+            ])
+          )
+        );
+      allow delete: if isValidId(agentId) && isAdmin();
+    }
+
+    match /supervisor_assignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && (
+        isBootstrappedAdmin() ||
+        (
+          isVerifiedActiveProfile() &&
+          hasRolePermissionForUser(userDoc(), 'supervisors', 'view') && (
+            userDoc().roleId in ['administrator', 'accountant'] ||
+            (userDoc().roleId == 'supervisor' && existing().supervisorId == request.auth.uid && userHasZone(userDoc(), existing().zoneId))
+          )
+        )
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('supervisors', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('supervisors', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        );
+      allow create: if isValidId(assignmentId) &&
+        isAdmin() &&
+        isValidSupervisorAssignment(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        zoneExistsAndActive(incoming().zoneId) &&
+        exists(/databases/$(database)/documents/agents/$(incoming().agentId)) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(assignmentId) &&
+        isAdmin() &&
+        isValidSupervisorAssignment(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(assignmentId) && isAdmin();
+    }
+
+    match /daily_reports/{reportId} {
+      allow get: if isValidId(reportId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadOperationalDoc(userDoc(), 'daily_reports'))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('daily_reports', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('daily_reports', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('daily_reports', 'view') &&
+          resource.data.agentUserId == request.auth.uid
+        );
+
+      allow create: if isValidId(reportId) &&
+        isStaffWriter() &&
+        isValidDailyReport(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == 1 &&
+        incoming().recordStatus == 'active' &&
+        agentMatchesOperationalRecord(incoming()) &&
+        callerOwnsOperationalCreate(incoming()) &&
+        canCreateDailyReportRole(incoming());
+
+      allow update: if isValidId(reportId) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == existing().version + 1 &&
+        isValidDailyReport(incoming()) &&
+        (
+          isBootstrappedAdmin() ||
+          (
+            isVerifiedActiveProfile() && (
+              userDoc().roleId == 'administrator' ||
+              (
+                userHasZone(userDoc(), existing().zoneId) &&
+                (
+                  canEditOwnDailyReport(userDoc()) ||
+                  (
+                    userDoc().roleId == 'supervisor' &&
+                    existing().supervisorId == request.auth.uid &&
+                    existing().createdBy != request.auth.uid &&
+                    existing().agentUserId != request.auth.uid &&
+                    existing().status in ['Submitted', 'Pending Approval'] &&
+                    (
+                      (
+                        incoming().status == 'Approved' &&
+                        hasRolePermission('daily_reports', 'approve') &&
+                        incoming().approvedBy == request.auth.uid
+                      ) ||
+                      (
+                        incoming().status == 'Rejected' &&
+                        hasRolePermission('daily_reports', 'reject') &&
+                        incoming().rejectedBy == request.auth.uid
+                      )
+                    ) &&
+                    incoming().diff(existing()).affectedKeys().hasOnly([
+                      'status', 'rejectionReason', 'approvedBy', 'approvedAt',
+                      'rejectedBy', 'rejectedAt', 'version', 'updatedAt', 'updatedBy'
+                    ])
+                  )
+                )
+              )
+            )
+          )
+        );
+
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+
+    match /bit_subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadOperationalDoc(userDoc(), 'bit_subscriptions'))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_subscriptions', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.agentUserId == request.auth.uid
+        );
+
+      allow create: if isValidId(subscriptionId) &&
+        isStaffWriter() &&
+        isValidBitSubscription(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == 1 &&
+        incoming().recordStatus == 'active' &&
+        agentMatchesOperationalRecord(incoming()) &&
+        callerOwnsOperationalCreate(incoming()) &&
+        (
+          isBootstrappedAdmin() || (
+            hasRolePermissionForUser(userDoc(), 'bit_subscriptions', 'create') && (
+              (userDoc().roleId == 'administrator' && incoming().outstandingBalanceMinor == incoming().expectedAmountMinor - incoming().paidAmountMinor) ||
+              (
+                incoming().paidAmountMinor == 0 &&
+                incoming().outstandingBalanceMinor == incoming().expectedAmountMinor &&
+                incoming().status == 'Active'
+              )
+            )
+          )
+        );
+
+      allow update: if isValidId(subscriptionId) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == existing().version + 1 &&
+        isValidBitSubscription(incoming()) &&
+        (
+          isBootstrappedAdmin() ||
+          (
+            isVerifiedActiveProfile() && (
+              userDoc().roleId == 'administrator' ||
+              (
+                hasRolePermissionForUser(userDoc(), 'bit_subscriptions', 'edit') &&
+                (
+                  (userDoc().roleId == 'supervisor' && existing().supervisorId == request.auth.uid && userHasZone(userDoc(), existing().zoneId)) ||
+                  (userDoc().roleId == 'agent' && existing().agentUserId == request.auth.uid)
+                ) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'subscriberPhone', 'subscriberAddress', 'notes', 'version', 'updatedAt', 'updatedBy'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isValidId(subscriptionId) && isAdmin();
+    }
+
+    match /bit_payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadOperationalDoc(userDoc(), 'bit_subscriptions'))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_subscriptions', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.agentUserId == request.auth.uid
+        );
+      // Direct client creation of payments is restricted to Admins; Staff must use recordBitPayment Cloud Function.
+      allow create: if isValidId(paymentId) &&
+        isAdmin() &&
+        isValidBitPayment(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        exists(/databases/$(database)/documents/bit_subscriptions/$(incoming().subscriptionId)) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(paymentId) &&
+        isAdmin() &&
+        isValidBitPayment(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    match /bit_pages/{pageId} {
+      allow get: if isValidId(pageId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadOperationalDoc(userDoc(), 'bit_subscriptions'))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_subscriptions', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('bit_subscriptions', 'view') &&
+          resource.data.agentUserId == request.auth.uid
+        );
+      allow create: if isValidId(pageId) &&
+        isStaffWriter() &&
+        hasRolePermission('bit_subscriptions', 'create') &&
+        isValidBitPage(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        exists(/databases/$(database)/documents/bit_subscriptions/$(incoming().subscriptionId)) &&
+        agentMatchesOperationalRecord(incoming()) &&
+        callerOwnsOperationalCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(pageId) &&
+        isAdmin() &&
+        isValidBitPage(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(pageId) && isAdmin();
+    }
+
+    match /bit_changes/{changeId} {
+      allow get: if isValidId(changeId) && (
+        isBootstrappedAdmin() ||
+        (isVerifiedActiveProfile() && canReadOperationalDoc(userDoc(), 'bit_changes'))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_changes', 'view')) ||
+        (
+          isSupervisor() &&
+          hasRolePermission('bit_changes', 'view') &&
+          resource.data.supervisorId == request.auth.uid &&
+          isInUserZone(resource.data.zoneId)
+        ) ||
+        (
+          isAgent() &&
+          hasRolePermission('bit_changes', 'view') &&
+          resource.data.agentUserId == request.auth.uid
+        );
+      allow create: if isValidId(changeId) &&
+        isStaffWriter() &&
+        hasRolePermission('bit_changes', 'create') &&
+        isValidBitChange(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        exists(/databases/$(database)/documents/bit_subscriptions/$(incoming().subscriptionId)) &&
+        agentMatchesOperationalRecord(incoming()) &&
+        callerOwnsOperationalCreate(incoming()) &&
+        incoming().approvalStatus == 'Pending' &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().version == 1 &&
+        incoming().recordStatus == 'active';
+      // Non-admin approvals/rejections/reversals execute transactionally via reviewBitChange Cloud Function.
+      allow update: if isValidId(changeId) &&
+        isAdmin() &&
+        isValidBitChange(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if isValidId(changeId) && isAdmin();
+    }
+
+    match /bit_previous_history/{historyId} {
+      allow get: if isValidId(historyId) && isActiveUser() && (
+        isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_changes', 'view')) ||
+        (isSupervisor() && hasRolePermission('bit_changes', 'view') && isInUserZone(existing().zoneId))
+      );
+      allow list: if isAdmin() ||
+        (isAccountant() && hasRolePermission('bit_changes', 'view')) ||
+        (isSupervisor() && hasRolePermission('bit_changes', 'view') && isInUserZone(resource.data.zoneId));
+      allow create: if isValidId(historyId) &&
+        isAdmin() &&
+        isValidBitPreviousHistory(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || (isActiveUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isActiveUser() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(logId) &&
+        isActiveUser() &&
+        isValidAuditLog(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdBy == request.auth.uid &&
+        (!('userEmail' in incoming()) || incoming().userEmail == '' || incoming().userEmail == request.auth.token.email) &&
+        (!('userRole' in incoming()) || incoming().userRole == '' || isBootstrappedAdmin() || incoming().userRole == userDoc().roleId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isActiveUser() && (isAdmin() || existing().recipientUid == request.auth.uid);
+      allow list: if isAdmin() || (isActiveUser() && (resource.data.recipientUid == request.auth.uid || resource.data.createdBy == request.auth.uid));
+      allow create: if isValidId(notificationId) &&
+        isStaffWriter() &&
+        isValidNotification(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid &&
+        (
+          isAdmin() ||
+          (
+            'zoneId' in incoming() &&
+            incoming().zoneId != '' &&
+            isInUserZone(incoming().zoneId) &&
+            !('targetRole' in incoming() && incoming().targetRole == 'administrator')
+          )
+        );
+      allow update: if isValidId(notificationId) &&
+        isActiveUser() &&
+        isValidNotification(incoming()) &&
+        (isAdmin() || existing().recipientUid == request.auth.uid) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if isAdmin();
+      allow create: if isValidId(settingId) &&
+        isAdmin() &&
+        isValidSystemSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(settingId) &&
+        isAdmin() &&
+        isValidSystemSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /system_metadata/{metaId} {
+      allow get: if isValidId(metaId) && isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isValidId(metaId) && isAdmin() && isValidSystemMetadata(incoming()) && hasValidTimestampsOnCreate(incoming());
+      allow update: if isValidId(metaId) && isAdmin() && isValidSystemMetadata(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /backup_history/{backupId} {
+      allow get: if isValidId(backupId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(backupId) &&
+        isAdmin() &&
+        isValidBackupRecord(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidId(backupId) &&
+        isAdmin() &&
+        isValidBackupRecord(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+        existing().status == 'Verified' &&
+        incoming().status in ['Restored', 'Failed'];
+      allow delete: if false;
+    }
+
+    match /sync_logs/{syncLogId} {
+      allow get: if isValidId(syncLogId) && isActiveUser() && (isAdmin() || existing().userId == request.auth.uid);
+      allow list: if isAdmin() || (isActiveUser() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(syncLogId) &&
+        isStaffWriter() &&
+        isValidSyncLog(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if false;
+      allow delete: if isValidId(syncLogId) && isAdmin();
+    }
+
+    match /sync_conflicts/{conflictId} {
+      allow get: if isValidId(conflictId) && isActiveUser() && (
+        isAdmin() ||
+        existing().createdBy == request.auth.uid ||
+        (isSupervisor() && 'zoneId' in existing() && isInUserZone(existing().zoneId))
+      );
+      allow list: if isAdmin() || (
+        isActiveUser() && (
+          resource.data.createdBy == request.auth.uid ||
+          (isSupervisor() && 'zoneId' in resource.data && isInUserZone(resource.data.zoneId))
+        )
+      );
+      allow create: if isValidId(conflictId) &&
+        isStaffWriter() &&
+        isValidSyncConflict(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().updatedBy == request.auth.uid &&
+        (isAdmin() || ('zoneId' in incoming() && incoming().zoneId != '' && isInUserZone(incoming().zoneId)));
+      allow update: if isValidId(conflictId) &&
+        isValidSyncConflict(incoming()) &&
+        hasValidTimestampsOnUpdate(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        existing().status == 'Open' &&
+        incoming().status in ['ResolvedKeepServer', 'ResolvedUseLocal', 'ResolvedMerged'] &&
+        incoming().resolvedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'resolvedBy', 'resolvedAt', 'version', 'updatedAt', 'updatedBy'
+        ]) &&
+        (
+          isAdmin() ||
+          (isSupervisor() && 'zoneId' in existing() && userHasZone(userDoc(), existing().zoneId))
+        );
+      allow delete: if isValidId(conflictId) && isAdmin();
+    }
+
+    match /deleted_records/{deletedId} {
+      allow get: if isValidId(deletedId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(deletedId) &&
+        isAdmin() &&
+        isValidDeletedRecord(incoming()) &&
+        incoming().status == 'InRecycleBin' &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+      allow update: if isValidId(deletedId) &&
+        isAdmin() &&
+        isValidDeletedRecord(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'restoredBy', 'restoredAt']) &&
+        existing().status == 'InRecycleBin' &&
+        incoming().status in ['Restored', 'Purged'] &&
+        incoming().restoredBy == request.auth.uid;
+      allow delete: if isValidId(deletedId) && isAdmin() && existing().status != 'Restored';
+    }
+  }
+}
