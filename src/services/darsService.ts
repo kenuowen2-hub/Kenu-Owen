@@ -145,8 +145,8 @@ export async function initializeFreshDatabase(params: {
   }
 
   const cleanUsername = params.username.trim();
-  const cleanFullName = params.fullName.trim();
-  const cleanOrgName = params.organizationName.trim() || DEFAULT_SETTINGS.organizationName;
+  const cleanFullName = params.fullName.trim().slice(0, 120);
+  const cleanOrgName = (params.organizationName.trim() || DEFAULT_SETTINGS.organizationName).slice(0, 120);
   if (!/^[a-zA-Z0-9_.-]{3,48}$/.test(cleanUsername)) {
     throw new Error('Admin username must be 3–48 characters (letters, numbers, _, ., -).');
   }

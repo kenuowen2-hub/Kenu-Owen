@@ -199,7 +199,7 @@ test('One-time bootstrap rules enforce immutability, verified email/UID match, a
   assert.match(sysMetaBlock, /isBootstrappedAdmin\(\)/);
   assert.match(sysMetaBlock, /incoming\(\)\.initialized\s*==\s*true/);
   assert.match(sysMetaBlock, /incoming\(\)\.firstAdminUid\s*==\s*request\.auth\.uid/);
-  assert.match(sysMetaBlock, /allow\s+update:\s*if\s+false;/);
+  assert.match(sysMetaBlock, /allow\s+update:[\s\S]*metaId\s*!=\s*'bootstrap'[\s\S]*isVerifiedRole\('administrator'\)/);
   assert.match(sysMetaBlock, /allow\s+delete:\s*if\s+false;/);
 
   const usersBlock = extractMatchBlock('users');

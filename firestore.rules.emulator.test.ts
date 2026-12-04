@@ -1335,7 +1335,8 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
           action: 'SYSTEM_INITIALIZE',
           recordType: 'system_metadata',
           recordRef: 'bootstrap',
-          summary: `Initialized fresh DARS 2.0 database (${username}).`,
+          summary: `Initialized fresh DARS 2.0 database and first administrator account (${username}).`,
+          deviceMeta: 'Web · Emulator',
           createdAt: now,
           createdBy: uid,
         });
@@ -1361,13 +1362,24 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
       );
       assert.equal(userSnap.exists(), false);
 
-      // Cannot spoof firstAdminUid / firstAdminEmail or create another user pre-bootstrap
+      // Cannot spoof firstAdminUid / firstAdminEmail, create non-bootstrap system_metadata pre-bootstrap, or create another user pre-bootstrap
       await assertFails(
         setDoc(doc(bootstrapAdminDb, 'system_metadata', 'bootstrap'), {
           initialized: true,
           schemaVersion: '2.0.0',
           firstAdminUid: 'spoofed_uid',
           firstAdminEmail: 'attacker@example.com',
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(bootstrapAdminDb, 'system_metadata', 'other_meta'), {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: ADMIN_UID,
+          firstAdminEmail: BOOTSTRAP_EMAIL,
           appVersion: '2.0.0',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -1395,7 +1407,7 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
       // Valid atomic transaction succeeds
       await assertSucceeds(runAtomicBootstrap(bootstrapAdminDb, ADMIN_UID, BOOTSTRAP_EMAIL));
 
-      // Post-init reads succeed cleanly
+      // Verify all 22 created bootstrap documents (bootstrap, settings, admin user, 4 roles, 14 permissions, audit log)
       const postMeta = await assertSucceeds(
         getDoc(doc(bootstrapAdminDb, 'system_metadata', 'bootstrap'))
       );
@@ -1407,7 +1419,17 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
         getDoc(doc(bootstrapAdminDb, 'settings', 'system'))
       );
       assert.equal(settingsSnap.exists(), true);
-      await assertSucceeds(getDocs(collection(bootstrapAdminDb, 'roles')));
+
+      const rolesSnap = await assertSucceeds(getDocs(collection(bootstrapAdminDb, 'roles')));
+      assert.equal(rolesSnap.size, 4);
+
+      const permsSnap = await assertSucceeds(getDocs(collection(bootstrapAdminDb, 'permissions')));
+      assert.equal(permsSnap.size, 14);
+
+      const auditSnap = await assertSucceeds(
+        getDoc(doc(bootstrapAdminDb, 'audit_logs', `AUD_INIT_${ADMIN_UID}`))
+      );
+      assert.equal(auditSnap.exists(), true);
 
       // Accountant RBAC remains enforced post-bootstrap
       const accountantRole = DEFAULT_ROLE_DEFINITIONS.accountant;
@@ -1514,7 +1536,7 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
       );
       await assertFails(deleteDoc(doc(adminDb, 'system_metadata', 'bootstrap')));
 
-      // Nor overwrite bootstrap or create arbitrary non-bootstrap system_metadata docs
+      // Nor overwrite bootstrap (create/set), while non-bootstrap system_metadata remains strictly administrator-only
       await assertFails(
         setDoc(doc(adminDb, 'system_metadata', 'bootstrap'), {
           initialized: false,
@@ -1526,12 +1548,48 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
           updatedAt: serverTimestamp(),
         })
       );
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'system_metadata', 'schema_migration'), {
+          initialized: true,
+          schemaVersion: '2.0.1',
+          firstAdminUid: ADMIN_UID,
+          firstAdminEmail: BOOTSTRAP_EMAIL,
+          appVersion: '2.0.1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'system_metadata', 'schema_migration'), {
+          schemaVersion: '2.0.2',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(deleteDoc(doc(adminDb, 'system_metadata', 'schema_migration')));
 
-      // A second verified user cannot repeat bootstrap (rejected by transaction guard AND directly by Firestore rules)
+      // A second verified user cannot read/write non-bootstrap system_metadata or repeat bootstrap
       const secondUserDb = userDb('uid_second_user', {
         email: 'second.user@gmail.com',
         email_verified: true,
       });
+      await assertFails(getDoc(doc(secondUserDb, 'system_metadata', 'schema_migration')));
+      await assertFails(
+        updateDoc(doc(secondUserDb, 'system_metadata', 'schema_migration'), {
+          schemaVersion: '2.0.3',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(secondUserDb, 'system_metadata', 'schema_migration'), {
+          initialized: true,
+          schemaVersion: '2.0.2',
+          firstAdminUid: 'uid_second_user',
+          firstAdminEmail: 'second.user@gmail.com',
+          appVersion: '2.0.2',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
       await assert.rejects(
         () => runAtomicBootstrap(secondUserDb, 'uid_second_user', 'second.user@gmail.com', 'secondadmin'),
         /ALREADY_BOOTSTRAPPED/

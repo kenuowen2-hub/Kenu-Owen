@@ -1374,19 +1374,32 @@ service cloud.firestore {
     }
 
     match /system_metadata/{metaId} {
-      allow get: if isValidId(metaId) && ((metaId == 'bootstrap' && isSignedIn()) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(metaId) && ((metaId == 'bootstrap' && isSignedIn()) || isVerifiedRole('administrator'));
+      allow list: if isVerifiedRole('administrator');
       allow create: if isValidId(metaId) &&
-        metaId == 'bootstrap' &&
-        isBootstrappedAdmin() &&
         isValidSystemMetadata(incoming()) &&
         hasValidTimestampsOnCreate(incoming()) &&
-        incoming().initialized == true &&
-        incoming().firstAdminUid == request.auth.uid &&
-        'firstAdminEmail' in incoming() &&
-        incoming().firstAdminEmail is string &&
-        incoming().firstAdminEmail.lower() == request.auth.token.email.lower();
-      allow update: if false;
+        (
+          (
+            metaId == 'bootstrap' &&
+            isBootstrappedAdmin() &&
+            incoming().initialized == true &&
+            incoming().firstAdminUid == request.auth.uid &&
+            'firstAdminEmail' in incoming() &&
+            incoming().firstAdminEmail is string &&
+            incoming().firstAdminEmail.lower() == request.auth.token.email.lower()
+          ) ||
+          (
+            metaId != 'bootstrap' &&
+            isVerifiedRole('administrator')
+          )
+        );
+      allow update: if isValidId(metaId) &&
+        metaId != 'bootstrap' &&
+        isVerifiedRole('administrator') &&
+        isValidSystemMetadata(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
