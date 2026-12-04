@@ -40,6 +40,7 @@ export function AuthScreen() {
     userProfile,
     systemMetadata,
     connectionOk,
+    dataLoadError,
     theme,
     setTheme,
     refreshAllData,
@@ -85,6 +86,7 @@ export function AuthScreen() {
         recordType: 'auth',
         recordRef: cred.user.uid,
         summary: `Authenticated via Google Sign-In (${cred.user.email ?? cred.user.uid}).`,
+        bestEffort: true,
       }).catch(() => {});
       await refreshAllData();
     } catch (err) {
@@ -150,6 +152,7 @@ export function AuthScreen() {
         recordType: 'auth',
         recordRef: cred.user.uid,
         summary: `Authenticated via Email/Password (${loginEmail}).`,
+        bestEffort: true,
       }).catch(() => {});
       await refreshAllData();
     } catch (err) {
@@ -202,6 +205,16 @@ export function AuthScreen() {
     e.preventDefault();
     if (!firebaseUser) return;
     setErrorMsg(null);
+    if (!firebaseUser.emailVerified) {
+      setErrorMsg('Your email address must be verified before initializing the database.');
+      return;
+    }
+    if ((firebaseUser.email ?? '').toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+      setErrorMsg(
+        `Only the authorized primary administrator (${BOOTSTRAPPED_ADMIN_EMAIL}) can initialize the system.`
+      );
+      return;
+    }
     if (!/^[a-zA-Z0-9_.-]{3,48}$/.test(adminUsername.trim())) {
       setErrorMsg('Admin username must be 3–48 characters (letters, numbers, _, ., -).');
       return;
@@ -213,8 +226,6 @@ export function AuthScreen() {
     setSubmitting(true);
     try {
       await initializeFreshDatabase({
-        uid: firebaseUser.uid,
-        email: firebaseUser.email ?? BOOTSTRAPPED_ADMIN_EMAIL,
         fullName: adminFullName.trim(),
         username: adminUsername.trim(),
         organizationName: orgName.trim(),
@@ -222,7 +233,17 @@ export function AuthScreen() {
       notify('success', 'Fresh DARS 2.0 database initialized.');
       await refreshAllData();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Initialization failed.');
+      const raw = err instanceof Error ? err.message : 'Initialization failed.';
+      if (raw.includes('already been initialized') || raw.includes('already exists')) {
+        setInfoMsg('Database bootstrap was already completed. Refreshing workspace...');
+        await refreshAllData();
+      } else if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
+        setErrorMsg(
+          `Bootstrap write denied by Firestore security rules on "${FIREBASE_PROJECT_ID}". Ensure updated firestore.rules are deployed to ${FIREBASE_PROJECT_ID} and your account (${firebaseUser.email}) is email-verified.`
+        );
+      } else {
+        setErrorMsg(raw);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -233,6 +254,10 @@ export function AuthScreen() {
     if (!firebaseUser) return;
     setErrorMsg(null);
     setInfoMsg(null);
+    if (!systemMetadata?.initialized) {
+      setErrorMsg('System bootstrap must be completed by the primary administrator first.');
+      return;
+    }
     if (!firebaseUser.emailVerified) {
       setErrorMsg(
         'Your email address must be verified before submitting an activation request. Check your inbox or click Resend Verification Email.'
@@ -275,6 +300,48 @@ export function AuthScreen() {
     }
   };
 
+  // Signed-in state when Firestore access fails (e.g. rules not yet deployed to dars-2-db)
+  if (firebaseUser && dataLoadError) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="w-full max-w-lg rounded-xl border border-rose-200 dark:border-rose-900 bg-white dark:bg-slate-900 p-8 space-y-5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 text-rose-700 dark:text-rose-400">
+              <AlertCircle className="w-5 h-5 shrink-0" />
+              <h1 className="text-lg font-bold">Database Access Blocked</h1>
+            </div>
+            <button
+              type="button"
+              onClick={logoutUser}
+              className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:underline whitespace-nowrap shrink-0"
+            >
+              Sign out
+            </button>
+          </div>
+          <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+            {dataLoadError}
+          </p>
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+            <div className="font-semibold text-slate-800 dark:text-slate-200">
+              Deploy Security Rules &amp; Indexes to <span className="font-mono">{FIREBASE_PROJECT_ID}</span>
+            </div>
+            <pre className="font-mono text-[11px] overflow-x-auto text-slate-800 dark:text-slate-200">
+              firebase deploy --only firestore:rules,firestore:indexes
+            </pre>
+          </div>
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => refreshAllData()}
+            className="w-full py-2.5 px-4 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-sm font-medium hover:opacity-90 disabled:opacity-50"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // Signed-in states needing onboarding or pending activation
   if (firebaseUser && !systemMetadata?.initialized) {
     return (
@@ -302,7 +369,7 @@ export function AuthScreen() {
             <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 p-4 text-sm text-amber-800 dark:text-amber-300 space-y-2">
               <p className="font-semibold">Administrator Initialization Required</p>
               <p>
-                Signed in as <span className="font-mono">{firebaseUser.email}</span>. The fresh database has not been initialized yet. Sign in with the primary administrator account (<span className="font-mono">{BOOTSTRAPPED_ADMIN_EMAIL}</span>) to initialize system roles, settings, and the first administrator record.
+                Signed in as <span className="font-mono">{firebaseUser.email}</span>. The fresh database has not been initialized yet. Sign in with the primary administrator account (<span className="font-mono">{BOOTSTRAPPED_ADMIN_EMAIL}</span>) with a verified email to initialize system roles, settings, and the first administrator record.
               </p>
             </div>
           ) : (
@@ -377,13 +444,18 @@ export function AuthScreen() {
     );
   }
 
-  if (firebaseUser && systemMetadata?.initialized && !isBootstrappedAdmin && (!userProfile || !userProfile.isActive)) {
+  if (
+    firebaseUser &&
+    systemMetadata?.initialized &&
+    !isBootstrappedAdmin &&
+    (!firebaseUser.emailVerified || !userProfile || !userProfile.isActive || userProfile.recordStatus !== 'active')
+  ) {
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
         <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-5">
           <div className="flex items-center justify-between">
             <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              Account Pending Activation
+              {!firebaseUser.emailVerified ? 'Email Verification Required' : 'Account Pending Activation'}
             </h1>
             <button
               type="button"
@@ -393,7 +465,49 @@ export function AuthScreen() {
               Sign out
             </button>
           </div>
-          {!userProfile ? (
+          {!firebaseUser.emailVerified && userProfile ? (
+            <div className="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 p-3.5 text-xs text-amber-800 dark:text-amber-300 space-y-3">
+              <p className="font-medium">Verify your email address to continue</p>
+              <p>
+                Signed in as <span className="font-mono">{firebaseUser.email}</span>. Firestore security rules require a verified email before loading workspace records.
+              </p>
+              {infoMsg && <p className="text-emerald-700 dark:text-emerald-400">{infoMsg}</p>}
+              {errorMsg && <p className="text-rose-600 dark:text-rose-400">{errorMsg}</p>}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={async () => {
+                    setErrorMsg(null);
+                    setInfoMsg(null);
+                    try {
+                      await sendEmailVerification(firebaseUser);
+                      setInfoMsg('Verification email sent. Check your inbox.');
+                    } catch (err) {
+                      setErrorMsg(
+                        err instanceof Error ? err.message : 'Unable to send verification email.'
+                      );
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded border border-amber-400 dark:border-amber-700 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                >
+                  Resend Verification Email
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={async () => {
+                    setErrorMsg(null);
+                    await firebaseUser.reload();
+                    await refreshAllData();
+                  }}
+                  className="px-2.5 py-1.5 rounded bg-slate-900 dark:bg-emerald-600 text-white font-medium"
+                >
+                  Refresh Verification Status
+                </button>
+              </div>
+            </div>
+          ) : !userProfile ? (
             <form onSubmit={handleSelfRegistrationRequest} className="space-y-4">
               <p className="text-sm text-slate-600 dark:text-slate-300">
                 Your authentication account (<span className="font-mono">{firebaseUser.email}</span>) does not have an active DARS 2.0 user profile yet. Submit your details for Administrator approval.

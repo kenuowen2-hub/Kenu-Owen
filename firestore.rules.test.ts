@@ -132,7 +132,7 @@ test('Adversarial Scenario 8, 9, 10: financial write protection on subscriptions
 test('Adversarial Scenario 11, 12, 13: audit_logs identity lock, backup/deleted state machines, zone-scoped sync_conflicts', () => {
   const auditBlock = extractMatchBlock('audit_logs');
   assert.match(auditBlock, /allow\s+create:[\s\S]*isActiveUser\(\)/);
-  assert.match(auditBlock, /incoming\(\)\.userEmail\s*==\s*request\.auth\.token\.email/);
+  assert.match(auditBlock, /incoming\(\)\.userEmail\.lower\(\)\s*==\s*request\.auth\.token\.email\.lower\(\)/);
   assert.match(auditBlock, /incoming\(\)\.userRole\s*==\s*userDoc\(\)\.roleId/);
   assert.match(auditBlock, /allow\s+update:\s*if\s+false;\s*allow\s+delete:\s*if\s+false;/);
 
@@ -182,12 +182,38 @@ test('Adversarial Scenario 14: all composite queries in darsService and Cloud Fu
   }
 });
 
-test('Cloud Functions implement transactional recordBitPayment, reviewBitChange, and checkUsernameAvailability safely', () => {
+test('Cloud Functions implement transactional recordBitPayment, reviewBitChange, checkUsernameAvailability, and bootstrapInitialAdmin safely', () => {
   assert.match(functionsText, /export\s+const\s+recordBitPayment\s*=\s*onCall/);
+  assert.match(functionsText, /export\s+const\s+bootstrapInitialAdmin\s*=\s*onCall/);
   assert.match(functionsText, /db\.runTransaction/);
   assert.match(functionsText, /where\('idempotencyKey',\s*'==',\s*cleanKey\)/);
   assert.match(functionsText, /export\s+const\s+reviewBitChange\s*=\s*onCall/);
   assert.match(functionsText, /String\(change\.createdBy\s*\?\?\s*''\)\s*===\s*ctx\.uid/);
   assert.match(functionsText, /export\s+const\s+checkUsernameAvailability\s*=\s*onCall/);
   assert.equal(functionsText.includes('savvy-mountain-j3kqt'), false);
+});
+
+test('One-time bootstrap rules enforce immutability, verified email/UID match, and no pre-bootstrap spoofing', () => {
+  const sysMetaBlock = extractMatchBlock('system_metadata');
+  assert.match(sysMetaBlock, /metaId\s*==\s*'bootstrap'/);
+  assert.match(sysMetaBlock, /isBootstrappedAdmin\(\)/);
+  assert.match(sysMetaBlock, /incoming\(\)\.initialized\s*==\s*true/);
+  assert.match(sysMetaBlock, /incoming\(\)\.firstAdminUid\s*==\s*request\.auth\.uid/);
+  assert.match(sysMetaBlock, /allow\s+update:\s*if\s+false;/);
+  assert.match(sysMetaBlock, /allow\s+delete:\s*if\s+false;/);
+
+  const usersBlock = extractMatchBlock('users');
+  assert.match(usersBlock, /isBootstrappedAdmin\(\)\s*&&[\s\S]*request\.auth\.uid\s*==\s*userId/);
+  assert.match(usersBlock, /exists\(\/databases\/\$\(database\)\/documents\/system_metadata\/bootstrap\)/);
+
+  const darsServiceText = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/darsService.ts'),
+    'utf8'
+  );
+  assert.match(darsServiceText, /runTransaction\(db,\s*async\s*\(tx\)/);
+  assert.equal(
+    /initializeFreshDatabase\s*\(\s*params\s*:\s*\{[^}]*\b(uid|email|roleId)\b/.test(darsServiceText),
+    false,
+    'initializeFreshDatabase must derive uid/email/roleId strictly from auth.currentUser, not caller params'
+  );
 });

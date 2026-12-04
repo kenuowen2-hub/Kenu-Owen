@@ -15,14 +15,16 @@ import {
   getDoc,
   getDocs,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
   type Firestore,
 } from 'firebase/firestore';
-import { DEFAULT_ROLE_DEFINITIONS } from './src/utils/permissions.ts';
+import { ALL_MODULES, DEFAULT_ROLE_DEFINITIONS } from './src/utils/permissions.ts';
 
 const EMULATOR_PROJECT_ID = 'demo-dars-2-db';
 const BOOTSTRAP_EMAIL = 'kenuowen2@gmail.com';
@@ -1223,6 +1225,483 @@ describe('DARS 2.0 Firestore Security Rules — Emulator Runtime Suite (demo-dar
           updatedBy: SUP_A_UID,
         })
       );
+    });
+  });
+
+  describe('I. Fresh Start Onboarding, One-Time Bootstrap Hardening & Accountant RBAC', () => {
+    async function runAtomicBootstrap(
+      targetDb: Firestore,
+      uid: string,
+      email: string,
+      username = 'sysadmin'
+    ) {
+      return runTransaction(targetDb, async (tx) => {
+        const metaRef = doc(targetDb, 'system_metadata', 'bootstrap');
+        const userRef = doc(targetDb, 'users', uid);
+        const [metaSnap, userSnap] = await Promise.all([
+          tx.get(metaRef),
+          tx.get(userRef),
+        ]);
+        if (metaSnap.exists() || userSnap.exists()) {
+          throw new Error('ALREADY_BOOTSTRAPPED');
+        }
+
+        const now = serverTimestamp();
+        tx.set(metaRef, {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: uid,
+          firstAdminEmail: email,
+          appVersion: '2.0.0',
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        tx.set(doc(targetDb, 'settings', 'system'), {
+          organizationName: 'DARS Financial Operations',
+          organizationLogoUrl: '',
+          currencyCode: 'GHS',
+          defaultTheme: 'light',
+          language: 'en',
+          allowDuplicateDailyReports: false,
+          requireLoanApplicantsAmount: false,
+          bitMinPaymentMinor: 100,
+          bitDefaultCycleDays: 30,
+          backupSchedule: 'Manual',
+          updatedAt: now,
+          updatedBy: uid,
+        });
+
+        tx.set(userRef, {
+          uid,
+          username,
+          usernameLower: username.toLowerCase(),
+          email,
+          fullName: 'System Administrator',
+          roleId: 'administrator',
+          zoneIds: [],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: uid,
+          updatedBy: uid,
+        });
+
+        for (const [roleId, def] of Object.entries(DEFAULT_ROLE_DEFINITIONS)) {
+          tx.set(doc(targetDb, 'roles', roleId), {
+            id: def.id,
+            name: def.name,
+            description: def.description ?? '',
+            permissions: def.permissions,
+            recordStatus: 'active',
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+            createdBy: uid,
+            updatedBy: uid,
+          });
+        }
+
+        for (const mod of ALL_MODULES) {
+          tx.set(doc(targetDb, 'permissions', mod.key), {
+            moduleKey: mod.key,
+            label: mod.label,
+            actions: {
+              view: true,
+              create: true,
+              edit: true,
+              delete: true,
+              approve: true,
+              reject: true,
+              export: true,
+              restore: true,
+              manageSettings: true,
+            },
+            recordStatus: 'active',
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+            createdBy: uid,
+            updatedBy: uid,
+          });
+        }
+
+        tx.set(doc(targetDb, 'audit_logs', `AUD_INIT_${uid}`), {
+          userId: uid,
+          userEmail: email,
+          userRole: 'administrator',
+          action: 'SYSTEM_INITIALIZE',
+          recordType: 'system_metadata',
+          recordRef: 'bootstrap',
+          summary: `Initialized fresh DARS 2.0 database (${username}).`,
+          createdAt: now,
+          createdBy: uid,
+        });
+      });
+    }
+
+    it('1. First administrator bootstrap succeeds atomically via transaction and rejects payload identity spoofing', async () => {
+      await testEnv.clearFirestore();
+
+      const bootstrapAdminDb = userDb(ADMIN_UID, {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: true,
+      });
+
+      // Exact initial DarsContext.refreshAllData() pre-bootstrap reads
+      const metaSnap = await assertSucceeds(
+        getDoc(doc(bootstrapAdminDb, 'system_metadata', 'bootstrap'))
+      );
+      assert.equal(metaSnap.exists(), false);
+
+      const userSnap = await assertSucceeds(
+        getDoc(doc(bootstrapAdminDb, 'users', ADMIN_UID))
+      );
+      assert.equal(userSnap.exists(), false);
+
+      // Cannot spoof firstAdminUid / firstAdminEmail or create another user pre-bootstrap
+      await assertFails(
+        setDoc(doc(bootstrapAdminDb, 'system_metadata', 'bootstrap'), {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: 'spoofed_uid',
+          firstAdminEmail: 'attacker@example.com',
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(bootstrapAdminDb, 'users', 'someone_else_uid'), {
+          uid: 'someone_else_uid',
+          username: 'otheradmin',
+          usernameLower: 'otheradmin',
+          email: 'other@example.com',
+          fullName: 'Other Admin',
+          roleId: 'administrator',
+          zoneIds: [],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: ADMIN_UID,
+          updatedBy: ADMIN_UID,
+        })
+      );
+
+      // Valid atomic transaction succeeds
+      await assertSucceeds(runAtomicBootstrap(bootstrapAdminDb, ADMIN_UID, BOOTSTRAP_EMAIL));
+
+      // Post-init reads succeed cleanly
+      const postMeta = await assertSucceeds(
+        getDoc(doc(bootstrapAdminDb, 'system_metadata', 'bootstrap'))
+      );
+      assert.equal(postMeta.exists(), true);
+      assert.equal(postMeta.data()?.firstAdminUid, ADMIN_UID);
+      assert.equal(postMeta.data()?.firstAdminEmail, BOOTSTRAP_EMAIL);
+
+      const settingsSnap = await assertSucceeds(
+        getDoc(doc(bootstrapAdminDb, 'settings', 'system'))
+      );
+      assert.equal(settingsSnap.exists(), true);
+      await assertSucceeds(getDocs(collection(bootstrapAdminDb, 'roles')));
+
+      // Accountant RBAC remains enforced post-bootstrap
+      const accountantRole = DEFAULT_ROLE_DEFINITIONS.accountant;
+      await assertSucceeds(
+        updateDoc(doc(bootstrapAdminDb, 'roles', 'accountant'), {
+          permissions: {
+            ...accountantRole.permissions,
+            zones: { ...accountantRole.permissions.zones, export: true },
+          },
+          version: 2,
+          updatedAt: serverTimestamp(),
+          updatedBy: ADMIN_UID,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(bootstrapAdminDb, 'roles', 'accountant'), {
+          permissions: {
+            ...accountantRole.permissions,
+            daily_reports: { ...accountantRole.permissions.daily_reports, create: true },
+          },
+          version: 3,
+          updatedAt: serverTimestamp(),
+          updatedBy: ADMIN_UID,
+        })
+      );
+    });
+
+    it('2. Denies different verified email from performing bootstrap or creating an administrator account', async () => {
+      await testEnv.clearFirestore();
+
+      const otherDb = userDb('uid_intruder', {
+        email: 'intruder@gmail.com',
+        email_verified: true,
+      });
+
+      await assertFails(
+        setDoc(doc(otherDb, 'system_metadata', 'bootstrap'), {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: 'uid_intruder',
+          firstAdminEmail: 'intruder@gmail.com',
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(runAtomicBootstrap(otherDb, 'uid_intruder', 'intruder@gmail.com', 'intruder'));
+      await assertFails(
+        setDoc(doc(otherDb, 'users', 'uid_intruder'), {
+          uid: 'uid_intruder',
+          username: 'intruder',
+          usernameLower: 'intruder',
+          email: 'intruder@gmail.com',
+          fullName: 'Intruder',
+          roleId: 'administrator',
+          zoneIds: [],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: 'uid_intruder',
+          updatedBy: 'uid_intruder',
+        })
+      );
+    });
+
+    it('3. Denies unverified bootstrap email account from bootstrapping or writing user/settings docs', async () => {
+      await testEnv.clearFirestore();
+
+      const unverifiedBootstrapDb = userDb(ADMIN_UID, {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: false,
+      });
+
+      await assertFails(
+        setDoc(doc(unverifiedBootstrapDb, 'system_metadata', 'bootstrap'), {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: ADMIN_UID,
+          firstAdminEmail: BOOTSTRAP_EMAIL,
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        runAtomicBootstrap(unverifiedBootstrapDb, ADMIN_UID, BOOTSTRAP_EMAIL, 'unverifiedadmin')
+      );
+    });
+
+    it('4. Blocks second user or even administrator from repeating, resetting, updating, or deleting bootstrap', async () => {
+      await testEnv.clearFirestore();
+
+      const adminDb = userDb(ADMIN_UID, { email: BOOTSTRAP_EMAIL, email_verified: true });
+      await assertSucceeds(runAtomicBootstrap(adminDb, ADMIN_UID, BOOTSTRAP_EMAIL));
+
+      // Even the bootstrapped administrator cannot update or delete system_metadata/bootstrap
+      await assertFails(
+        updateDoc(doc(adminDb, 'system_metadata', 'bootstrap'), {
+          initialized: false,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(deleteDoc(doc(adminDb, 'system_metadata', 'bootstrap')));
+
+      // Nor overwrite bootstrap or create arbitrary non-bootstrap system_metadata docs
+      await assertFails(
+        setDoc(doc(adminDb, 'system_metadata', 'bootstrap'), {
+          initialized: false,
+          schemaVersion: '2.0.0',
+          firstAdminUid: 'other_uid',
+          firstAdminEmail: 'other@example.com',
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // A second verified user cannot repeat bootstrap (rejected by transaction guard AND directly by Firestore rules)
+      const secondUserDb = userDb('uid_second_user', {
+        email: 'second.user@gmail.com',
+        email_verified: true,
+      });
+      await assert.rejects(
+        () => runAtomicBootstrap(secondUserDb, 'uid_second_user', 'second.user@gmail.com', 'secondadmin'),
+        /ALREADY_BOOTSTRAPPED/
+      );
+      await assertFails(
+        setDoc(doc(secondUserDb, 'system_metadata', 'bootstrap'), {
+          initialized: true,
+          schemaVersion: '2.0.0',
+          firstAdminUid: 'uid_second_user',
+          firstAdminEmail: 'second.user@gmail.com',
+          appVersion: '2.0.0',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(secondUserDb, 'users', 'uid_second_user'), {
+          uid: 'uid_second_user',
+          username: 'secondadmin',
+          usernameLower: 'secondadmin',
+          email: 'second.user@gmail.com',
+          fullName: 'Second User',
+          roleId: 'administrator',
+          zoneIds: [],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: 'uid_second_user',
+          updatedBy: 'uid_second_user',
+        })
+      );
+    });
+
+    it('5. Enforces concurrency protection: simultaneous bootstrap transactions allow only one winner', async () => {
+      await testEnv.clearFirestore();
+
+      const adminTab1Db = userDb(ADMIN_UID, { email: BOOTSTRAP_EMAIL, email_verified: true });
+      const adminTab2Db = userDb('uid_admin_tab2', { email: BOOTSTRAP_EMAIL, email_verified: true });
+
+      const results = await Promise.allSettled([
+        runAtomicBootstrap(adminTab1Db, ADMIN_UID, BOOTSTRAP_EMAIL, 'admin_tab1'),
+        runAtomicBootstrap(adminTab2Db, 'uid_admin_tab2', BOOTSTRAP_EMAIL, 'admin_tab2'),
+      ]);
+
+      const fulfilledCount = results.filter((r) => r.status === 'fulfilled').length;
+      const rejectedCount = results.filter((r) => r.status === 'rejected').length;
+      assert.equal(fulfilledCount, 1, 'Exactly one concurrent bootstrap transaction must succeed');
+      assert.equal(rejectedCount, 1, 'The losing concurrent bootstrap transaction must abort');
+
+      const metaSnap = await assertSucceeds(getDoc(doc(adminTab1Db, 'system_metadata', 'bootstrap')));
+      assert.equal(metaSnap.exists(), true);
+
+      // Same-UID multi-tab concurrent attempts must also allow at most one winner when reset
+      await testEnv.clearFirestore();
+      const sameUserTabA = userDb(ADMIN_UID, { email: BOOTSTRAP_EMAIL, email_verified: true });
+      const sameUserTabB = userDb(ADMIN_UID, { email: BOOTSTRAP_EMAIL, email_verified: true });
+      const sameUidResults = await Promise.allSettled([
+        runAtomicBootstrap(sameUserTabA, ADMIN_UID, BOOTSTRAP_EMAIL, 'admin_same_a'),
+        runAtomicBootstrap(sameUserTabB, ADMIN_UID, BOOTSTRAP_EMAIL, 'admin_same_b'),
+      ]);
+      assert.equal(sameUidResults.filter((r) => r.status === 'fulfilled').length, 1);
+      assert.equal(sameUidResults.filter((r) => r.status === 'rejected').length, 1);
+    });
+
+    it('6. Supports normal login and scoped RBAC for Administrator, Supervisor, Agent, and Accountant after bootstrap', async () => {
+      await testEnv.clearFirestore();
+
+      const adminDb = userDb(ADMIN_UID, { email: BOOTSTRAP_EMAIL, email_verified: true });
+      await assertSucceeds(runAtomicBootstrap(adminDb, ADMIN_UID, BOOTSTRAP_EMAIL));
+
+      // Normal admin login reads bootstrap state, profile, creates Zone + Supervisor + Agent + Accountant users
+      await assertSucceeds(getDoc(doc(adminDb, 'system_metadata', 'bootstrap')));
+      const adminProfile = await assertSucceeds(getDoc(doc(adminDb, 'users', ADMIN_UID)));
+      assert.equal(adminProfile.data()?.roleId, 'administrator');
+
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'zones', ZONE_A_ID), {
+          code: 'ZA01',
+          name: 'Zone Alpha',
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: ADMIN_UID,
+          updatedBy: ADMIN_UID,
+        })
+      );
+
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'users', SUP_A_UID), {
+          uid: SUP_A_UID,
+          username: 'sup_alpha',
+          usernameLower: 'sup_alpha',
+          email: 'sup.alpha@dars.local',
+          fullName: 'Supervisor Alpha',
+          roleId: 'supervisor',
+          zoneIds: [ZONE_A_ID],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: ADMIN_UID,
+          updatedBy: ADMIN_UID,
+        })
+      );
+
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'users', AGENT_A1_UID), {
+          uid: AGENT_A1_UID,
+          username: 'agent_alpha',
+          usernameLower: 'agent_alpha',
+          email: 'agent.alpha@dars.local',
+          fullName: 'Agent Alpha',
+          roleId: 'agent',
+          zoneIds: [ZONE_A_ID],
+          agentId: AGENT_A1_DOC_ID,
+          supervisorId: SUP_A_UID,
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: ADMIN_UID,
+          updatedBy: ADMIN_UID,
+        })
+      );
+
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'users', ACCOUNTANT_UID), {
+          uid: ACCOUNTANT_UID,
+          username: 'acct_one',
+          usernameLower: 'acct_one',
+          email: 'accountant@dars.local',
+          fullName: 'Chief Accountant',
+          roleId: 'accountant',
+          zoneIds: [],
+          isActive: true,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          createdBy: ADMIN_UID,
+          updatedBy: ADMIN_UID,
+        })
+      );
+
+      // Normal Supervisor login reads bootstrap/profile/assigned zone, blocked from modifying system settings
+      const supDb = userDb(SUP_A_UID, { email: 'sup.alpha@dars.local', email_verified: true });
+      await assertSucceeds(getDoc(doc(supDb, 'system_metadata', 'bootstrap')));
+      await assertSucceeds(getDoc(doc(supDb, 'users', SUP_A_UID)));
+      await assertSucceeds(getDoc(doc(supDb, 'zones', ZONE_A_ID)));
+      await assertFails(deleteDoc(doc(supDb, 'zones', ZONE_A_ID)));
+
+      // Normal Agent login reads bootstrap/profile/assigned zone, blocked from creating another user
+      const agentDb = userDb(AGENT_A1_UID, { email: 'agent.alpha@dars.local', email_verified: true });
+      await assertSucceeds(getDoc(doc(agentDb, 'system_metadata', 'bootstrap')));
+      await assertSucceeds(getDoc(doc(agentDb, 'users', AGENT_A1_UID)));
+      await assertSucceeds(getDoc(doc(agentDb, 'zones', ZONE_A_ID)));
+      await assertFails(deleteDoc(doc(agentDb, 'zones', ZONE_A_ID)));
+
+      // Newly provisioned Accountant logs in normally, can read zones, and cannot mutate zones
+      const acctDb = userDb(ACCOUNTANT_UID, { email: 'accountant@dars.local', email_verified: true });
+      await assertSucceeds(getDoc(doc(acctDb, 'system_metadata', 'bootstrap')));
+      await assertSucceeds(getDoc(doc(acctDb, 'users', ACCOUNTANT_UID)));
+      await assertSucceeds(getDoc(doc(acctDb, 'zones', ZONE_A_ID)));
+      await assertFails(deleteDoc(doc(acctDb, 'zones', ZONE_A_ID)));
     });
   });
 });

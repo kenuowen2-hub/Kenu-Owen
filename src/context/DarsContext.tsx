@@ -9,9 +9,11 @@ import {
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  FIREBASE_PROJECT_ID,
   IS_FIREBASE_CONFIGURED,
   testConnection,
 } from '../services/firebase';
+import { handleFirestoreError, OperationType } from '../services/firestoreErrors';
 import {
   DEFAULT_SETTINGS,
   fetchScopedCollectionsForUser,
@@ -68,6 +70,7 @@ interface DarsContextValue {
   t: TranslationDictionary;
   connectionOk: boolean;
   loadingData: boolean;
+  dataLoadError: string | null;
   syncStatus: SyncStatusSummary;
   queueItems: OfflineQueueItem[];
   zones: Zone[];
@@ -121,6 +124,7 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
   });
   const [connectionOk, setConnectionOk] = useState(true);
   const [loadingData, setLoadingData] = useState(false);
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -148,7 +152,7 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
   const isBootstrappedAdmin = useMemo(() => {
     return (
       Boolean(firebaseUser?.emailVerified) &&
-      firebaseUser?.email === BOOTSTRAPPED_ADMIN_EMAIL &&
+      (firebaseUser?.email ?? '').toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
       !systemMetadata?.initialized
     );
   }, [firebaseUser, systemMetadata]);
@@ -217,6 +221,8 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
       setAuthReady(true);
       if (!u) {
         setUserProfile(null);
+        setSystemMetadata(null);
+        setDataLoadError(null);
         setZones([]);
         setAgents([]);
         setDailyReports([]);
@@ -239,16 +245,27 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
   const refreshAllData = useCallback(async () => {
     if (!firebaseUser || !IS_FIREBASE_CONFIGURED) return;
     setLoadingData(true);
+    setDataLoadError(null);
     try {
       await refreshQueue(firebaseUser.uid);
 
-      const metaSnap = await getDoc(doc(db, 'system_metadata', 'bootstrap'));
+      let metaSnap;
+      try {
+        metaSnap = await getDoc(doc(db, 'system_metadata', 'bootstrap'));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, 'system_metadata/bootstrap');
+      }
       const metaExists = metaSnap.exists();
       setSystemMetadata(
         metaExists ? (metaSnap.data() as SystemMetadata) : null
       );
 
-      const userSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      let userSnap;
+      try {
+        userSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
+      }
       const profile = userSnap.exists()
         ? ({ id: userSnap.id, ...(userSnap.data() as Record<string, unknown>) } as UserAccount)
         : null;
@@ -256,21 +273,29 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
 
       const activeBootstrapAdmin =
         Boolean(firebaseUser.emailVerified) &&
-        firebaseUser.email === BOOTSTRAPPED_ADMIN_EMAIL &&
+        (firebaseUser.email ?? '').toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() &&
         !metaExists;
 
-      // Only query settings and operational collections if initialized and user is active or bootstrapped admin
+      // Only query settings and operational collections if initialized and user is verified & active (or bootstrapped admin)
       if (!metaExists) {
         setLoadingData(false);
         return;
       }
 
-      if (!activeBootstrapAdmin && (!profile || !profile.isActive || profile.recordStatus !== 'active')) {
+      if (
+        !activeBootstrapAdmin &&
+        (!firebaseUser.emailVerified || !profile || !profile.isActive || profile.recordStatus !== 'active')
+      ) {
         setLoadingData(false);
         return;
       }
 
-      const settingsSnap = await getDoc(doc(db, 'settings', 'system'));
+      let settingsSnap;
+      try {
+        settingsSnap = await getDoc(doc(db, 'settings', 'system'));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, 'settings/system');
+      }
       if (settingsSnap.exists()) {
         const s = settingsSnap.data() as SystemSettings;
         setSettings(s);
@@ -352,12 +377,45 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
         if (cdr.length) setDailyReports(cdr as unknown as DailyReport[]);
         if (cbs.length) setBitSubscriptions(cbs as unknown as BitSubscription[]);
       } else {
-        console.error('Data refresh error:', err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        let parsedPath: string | null = null;
+        let parsedError = rawMsg;
+        let handledByFirestoreHelper = false;
+        try {
+          const parsed = JSON.parse(rawMsg) as { error?: string; path?: string | null };
+          if (parsed && typeof parsed === 'object' && 'error' in parsed) {
+            handledByFirestoreHelper = true;
+            parsedError = String(parsed.error ?? rawMsg);
+            parsedPath = parsed.path ?? null;
+          }
+        } catch {
+          // Non-JSON error
+        }
+        if (!handledByFirestoreHelper) {
+          console.error('Data refresh error:', err);
+        }
+        const isPermDenied =
+          parsedError.includes('Missing or insufficient permissions') ||
+          parsedError.includes('permission-denied');
+        if (
+          isPermDenied &&
+          (parsedPath === 'system_metadata/bootstrap' || parsedPath?.startsWith('users/'))
+        ) {
+          setDataLoadError(
+            `Firestore security rules for project "${FIREBASE_PROJECT_ID}" rejected reading ${parsedPath}. Deploy firestore.rules and firestore.indexes.json (firebase deploy --only firestore:rules,firestore:indexes), then click Retry Connection.`
+          );
+        } else if (isPermDenied) {
+          setDataLoadError(
+            `Firestore permission denied on ${parsedPath ?? 'requested collection'}. Ensure your email is verified, your account is active, and firestore.rules are deployed to "${FIREBASE_PROJECT_ID}".`
+          );
+        } else {
+          setDataLoadError(`Data refresh failed: ${parsedError}`);
+        }
       }
     } finally {
       setLoadingData(false);
     }
-  }, [firebaseUser, isBootstrappedAdmin, isOnline, refreshQueue]);
+  }, [firebaseUser, isOnline, refreshQueue]);
 
   useEffect(() => {
     if (authReady && firebaseUser) {
@@ -442,6 +500,7 @@ export function DarsProvider({ children }: { children: React.ReactNode }) {
     t: TRANSLATIONS[language],
     connectionOk,
     loadingData,
+    dataLoadError,
     syncStatus,
     queueItems,
     zones,

@@ -7,6 +7,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -14,10 +15,14 @@ import {
   writeBatch,
   type QueryConstraint,
 } from 'firebase/firestore';
-import { auth, db } from './firebase';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db } from './firebase';
 import { handleFirestoreError, OperationType } from './firestoreErrors';
 import { offlineStorage } from './offlineStorage';
-import { checkUsernameAvailabilityRemote } from './functionsClient';
+import {
+  bootstrapInitialAdminRemote,
+  checkUsernameAvailabilityRemote,
+  isFunctionsConfigured,
+} from './functionsClient';
 import { DEFAULT_ROLE_DEFINITIONS, ALL_MODULES } from '../utils/permissions';
 import { computeSnapshotChecksum } from '../utils/backup';
 import { detectVersionConflict, createQueueItem } from '../utils/offlineSync';
@@ -72,6 +77,7 @@ export async function writeAuditLog(entry: {
   beforeSummary?: string;
   afterSummary?: string;
   userRole?: string;
+  bestEffort?: boolean;
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
@@ -96,8 +102,11 @@ export async function writeAuditLog(entry: {
   try {
     await setDoc(doc(db, 'audit_logs', id), payload);
   } catch (err) {
-    // Audit write should surface structured error if permission denied
-    if (err instanceof Error && err.message.includes('Missing or insufficient permissions')) {
+    if (
+      !entry.bestEffort &&
+      err instanceof Error &&
+      err.message.includes('Missing or insufficient permissions')
+    ) {
       handleFirestoreError(err, OperationType.CREATE, `audit_logs/${id}`);
     }
   }
@@ -117,106 +126,167 @@ export async function fetchCollectionSafe<T extends { id: string }>(
 }
 
 export async function initializeFreshDatabase(params: {
-  uid: string;
-  email: string;
   fullName: string;
   username: string;
   organizationName: string;
 }): Promise<void> {
-  const batch = writeBatch(db);
-  const now = serverTimestamp();
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Authentication required before initializing DARS 2.0.');
+  }
+  if (!currentUser.emailVerified) {
+    throw new Error('Your email address must be verified before bootstrapping the system.');
+  }
+  const verifiedEmail = (currentUser.email ?? '').trim();
+  if (!verifiedEmail || verifiedEmail.toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+    throw new Error(
+      `Only the authorized primary administrator account (${BOOTSTRAPPED_ADMIN_EMAIL}) may perform initial bootstrap.`
+    );
+  }
 
+  const cleanUsername = params.username.trim();
+  const cleanFullName = params.fullName.trim();
+  const cleanOrgName = params.organizationName.trim() || DEFAULT_SETTINGS.organizationName;
+  if (!/^[a-zA-Z0-9_.-]{3,48}$/.test(cleanUsername)) {
+    throw new Error('Admin username must be 3–48 characters (letters, numbers, _, ., -).');
+  }
+  if (cleanFullName.length < 2) {
+    throw new Error('Administrator full name is required.');
+  }
+
+  if (isFunctionsConfigured()) {
+    await bootstrapInitialAdminRemote({
+      fullName: cleanFullName,
+      username: cleanUsername,
+      organizationName: cleanOrgName,
+    });
+    return;
+  }
+
+  const uid = currentUser.uid;
   const metaRef = doc(db, 'system_metadata', 'bootstrap');
-  const metaPayload: Omit<SystemMetadata, 'createdAt' | 'updatedAt'> & {
-    createdAt: unknown;
-    updatedAt: unknown;
-  } = {
-    initialized: true,
-    schemaVersion: '2.0.0',
-    firstAdminUid: params.uid,
-    firstAdminEmail: params.email,
-    appVersion: '2.0.0',
-    createdAt: now,
-    updatedAt: now,
-  };
-  batch.set(metaRef, metaPayload);
-
   const settingsRef = doc(db, 'settings', 'system');
-  batch.set(settingsRef, {
-    ...DEFAULT_SETTINGS,
-    organizationName: params.organizationName.trim() || DEFAULT_SETTINGS.organizationName,
-    updatedAt: now,
-    updatedBy: params.uid,
-  });
-
-  const adminUserRef = doc(db, 'users', params.uid);
-  batch.set(adminUserRef, {
-    uid: params.uid,
-    username: params.username.trim(),
-    usernameLower: params.username.trim().toLowerCase(),
-    email: params.email.trim(),
-    fullName: params.fullName.trim(),
-    roleId: 'administrator',
-    zoneIds: [],
-    isActive: true,
-    recordStatus: 'active',
-    version: 1,
-    createdAt: now,
-    updatedAt: now,
-    createdBy: params.uid,
-    updatedBy: params.uid,
-  });
-
-  for (const roleId of Object.keys(DEFAULT_ROLE_DEFINITIONS) as RoleId[]) {
-    const roleDef = DEFAULT_ROLE_DEFINITIONS[roleId];
-    batch.set(doc(db, 'roles', roleId), {
-      id: roleDef.id,
-      name: roleDef.name,
-      description: roleDef.description ?? '',
-      permissions: roleDef.permissions,
-      recordStatus: 'active',
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-      createdBy: params.uid,
-      updatedBy: params.uid,
-    });
-  }
-
-  for (const mod of ALL_MODULES) {
-    batch.set(doc(db, 'permissions', mod.key), {
-      moduleKey: mod.key,
-      label: mod.label,
-      actions: {
-        view: true,
-        create: true,
-        edit: true,
-        delete: true,
-        approve: true,
-        reject: true,
-        export: true,
-        restore: true,
-        manageSettings: true,
-      },
-      recordStatus: 'active',
-      version: 1,
-      createdAt: now,
-      updatedAt: now,
-      createdBy: params.uid,
-      updatedBy: params.uid,
-    });
-  }
+  const adminUserRef = doc(db, 'users', uid);
+  const auditRef = doc(db, 'audit_logs', makeDocId('AUD'));
 
   try {
-    await batch.commit();
-    await writeAuditLog({
-      action: 'SYSTEM_INITIALIZE',
-      recordType: 'system_metadata',
-      recordRef: 'bootstrap',
-      summary: `Initialized fresh DARS 2.0 database and first administrator account (${params.username}).`,
-      userRole: 'administrator',
+    await runTransaction(db, async (tx) => {
+      const [metaSnap, userSnap] = await Promise.all([
+        tx.get(metaRef),
+        tx.get(adminUserRef),
+      ]);
+
+      if (metaSnap.exists()) {
+        throw new Error(
+          'BOOTSTRAP_ALREADY_COMPLETED: Database has already been initialized. Refreshing session.'
+        );
+      }
+      if (userSnap.exists()) {
+        throw new Error(
+          'BOOTSTRAP_ALREADY_COMPLETED: Administrator profile already exists. Refreshing session.'
+        );
+      }
+
+      const now = serverTimestamp();
+      const metaPayload: Omit<SystemMetadata, 'createdAt' | 'updatedAt'> & {
+        createdAt: unknown;
+        updatedAt: unknown;
+      } = {
+        initialized: true,
+        schemaVersion: '2.0.0',
+        firstAdminUid: uid,
+        firstAdminEmail: verifiedEmail,
+        appVersion: '2.0.0',
+        createdAt: now,
+        updatedAt: now,
+      };
+      tx.set(metaRef, metaPayload);
+
+      tx.set(settingsRef, {
+        ...DEFAULT_SETTINGS,
+        organizationName: cleanOrgName,
+        updatedAt: now,
+        updatedBy: uid,
+      });
+
+      tx.set(adminUserRef, {
+        uid,
+        username: cleanUsername,
+        usernameLower: cleanUsername.toLowerCase(),
+        email: verifiedEmail,
+        fullName: cleanFullName,
+        roleId: 'administrator',
+        zoneIds: [],
+        isActive: true,
+        recordStatus: 'active',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: uid,
+        updatedBy: uid,
+      });
+
+      for (const roleId of Object.keys(DEFAULT_ROLE_DEFINITIONS) as RoleId[]) {
+        const roleDef = DEFAULT_ROLE_DEFINITIONS[roleId];
+        tx.set(doc(db, 'roles', roleId), {
+          id: roleDef.id,
+          name: roleDef.name,
+          description: roleDef.description ?? '',
+          permissions: roleDef.permissions,
+          recordStatus: 'active',
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: uid,
+          updatedBy: uid,
+        });
+      }
+
+      for (const mod of ALL_MODULES) {
+        tx.set(doc(db, 'permissions', mod.key), {
+          moduleKey: mod.key,
+          label: mod.label,
+          actions: {
+            view: true,
+            create: true,
+            edit: true,
+            delete: true,
+            approve: true,
+            reject: true,
+            export: true,
+            restore: true,
+            manageSettings: true,
+          },
+          recordStatus: 'active',
+          version: 1,
+          createdAt: now,
+          updatedAt: now,
+          createdBy: uid,
+          updatedBy: uid,
+        });
+      }
+
+      tx.set(auditRef, {
+        userId: uid,
+        userEmail: verifiedEmail,
+        userRole: 'administrator',
+        action: 'SYSTEM_INITIALIZE',
+        recordType: 'system_metadata',
+        recordRef: 'bootstrap',
+        summary: `Initialized fresh DARS 2.0 database and first administrator account (${cleanUsername}).`,
+        deviceMeta:
+          typeof navigator !== 'undefined'
+            ? `${window.darsDesktop ? 'Desktop' : 'Web'} · ${navigator.platform || 'Unknown'}`.slice(0, 240)
+            : 'Web',
+        createdAt: now,
+        createdBy: uid,
+      });
     });
   } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (rawMsg.includes('BOOTSTRAP_ALREADY_COMPLETED:')) {
+      throw new Error(rawMsg.replace('BOOTSTRAP_ALREADY_COMPLETED:', '').trim());
+    }
     handleFirestoreError(err, OperationType.WRITE, 'system_metadata/bootstrap');
   }
 }

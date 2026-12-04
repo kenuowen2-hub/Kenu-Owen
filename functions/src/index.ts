@@ -18,9 +18,114 @@ const adminAuth = getAuth(app);
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const BOOTSTRAPPED_ADMIN_EMAIL = 'kenuowen2@gmail.com';
 const VALID_ROLES = new Set(['administrator', 'supervisor', 'agent', 'accountant']);
 const VALID_PAYMENT_METHODS = new Set(['Cash', 'Mobile Money', 'Bank Transfer', 'Other']);
 const VALID_SUB_STATUSES = new Set(['Active', 'Completed', 'Defaulted', 'Suspended', 'Cancelled']);
+
+const SERVER_MODULE_LIST = [
+  { key: 'dashboard', label: 'Dashboard' },
+  { key: 'daily_reports', label: 'Daily Reports' },
+  { key: 'bit_subscriptions', label: 'Bit Subscriptions' },
+  { key: 'bit_changes', label: 'Bit Changes' },
+  { key: 'agents', label: 'Agents' },
+  { key: 'zones', label: 'Zones' },
+  { key: 'supervisors', label: 'Supervisors' },
+  { key: 'users', label: 'User Management' },
+  { key: 'roles', label: 'Roles & Permissions' },
+  { key: 'reporting', label: 'Reports & Analytics' },
+  { key: 'audit_logs', label: 'Audit Logs' },
+  { key: 'data_management', label: 'Data Management & Backups' },
+  { key: 'excel_sync', label: 'Excel Integration' },
+  { key: 'settings', label: 'Settings' },
+] as const;
+
+function buildRoleActionSet(overrides: Partial<Record<string, boolean>> = {}) {
+  return {
+    view: false,
+    create: false,
+    edit: false,
+    delete: false,
+    approve: false,
+    reject: false,
+    export: false,
+    restore: false,
+    manageSettings: false,
+    ...overrides,
+  };
+}
+
+function buildDefaultRoleDefs() {
+  const full = buildRoleActionSet({
+    view: true,
+    create: true,
+    edit: true,
+    delete: true,
+    approve: true,
+    reject: true,
+    export: true,
+    restore: true,
+    manageSettings: true,
+  });
+
+  return [
+    {
+      id: 'administrator',
+      name: 'Administrator',
+      description: 'Full operational, security, user, role, backup, and system configuration access.',
+      permissions: Object.fromEntries(SERVER_MODULE_LIST.map((m) => [m.key, { ...full }])),
+    },
+    {
+      id: 'supervisor',
+      name: 'Supervisor',
+      description: 'Manages assigned agents and zones, reviews daily reports and bit change requests.',
+      permissions: {
+        dashboard: buildRoleActionSet({ view: true }),
+        daily_reports: buildRoleActionSet({ view: true, create: true, edit: true, approve: true, reject: true, export: true }),
+        bit_subscriptions: buildRoleActionSet({ view: true, create: true, edit: true, export: true }),
+        bit_changes: buildRoleActionSet({ view: true, create: true, approve: true, reject: true, export: true }),
+        agents: buildRoleActionSet({ view: true, create: true, edit: true }),
+        zones: buildRoleActionSet({ view: true }),
+        supervisors: buildRoleActionSet({ view: true }),
+        reporting: buildRoleActionSet({ view: true, export: true }),
+        excel_sync: buildRoleActionSet({ view: true, export: true }),
+        audit_logs: buildRoleActionSet({ view: true }),
+        settings: buildRoleActionSet({ view: true }),
+      },
+    },
+    {
+      id: 'agent',
+      name: 'Agent',
+      description: 'Submits daily field reports, registers bit subscriptions, records payments, and requests bit changes.',
+      permissions: {
+        dashboard: buildRoleActionSet({ view: true }),
+        daily_reports: buildRoleActionSet({ view: true, create: true, edit: true }),
+        bit_subscriptions: buildRoleActionSet({ view: true, create: true, edit: true }),
+        bit_changes: buildRoleActionSet({ view: true, create: true }),
+        agents: buildRoleActionSet({ view: true }),
+        zones: buildRoleActionSet({ view: true }),
+        settings: buildRoleActionSet({ view: true }),
+      },
+    },
+    {
+      id: 'accountant',
+      name: 'Accountant',
+      description: 'Read-only financial reporting, collection reconciliation, and authorized export access.',
+      permissions: {
+        dashboard: buildRoleActionSet({ view: true }),
+        daily_reports: buildRoleActionSet({ view: true, export: true }),
+        bit_subscriptions: buildRoleActionSet({ view: true, export: true }),
+        bit_changes: buildRoleActionSet({ view: true, export: true }),
+        agents: buildRoleActionSet({ view: true }),
+        zones: buildRoleActionSet({ view: true }),
+        reporting: buildRoleActionSet({ view: true, export: true }),
+        excel_sync: buildRoleActionSet({ view: true, export: true }),
+        audit_logs: buildRoleActionSet({ view: true }),
+        settings: buildRoleActionSet({ view: true }),
+      },
+    },
+  ];
+}
 
 interface CallerContext {
   uid: string;
@@ -53,7 +158,7 @@ async function getCallerContext(authInfo: {
     db.collection('system_metadata').doc('bootstrap').get(),
   ]);
 
-  if (!metaSnap.exists && email === 'kenuowen2@gmail.com') {
+  if (!metaSnap.exists && email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL) {
     return {
       uid: authInfo.uid,
       email,
@@ -177,6 +282,159 @@ export const checkUsernameAvailability = onCall({ cors: true }, async (request) 
 
   const available = snap.docs.every((d) => Boolean(excludeUid) && d.id === excludeUid);
   return { available };
+});
+
+/**
+ * One-time transactional bootstrap for the initial Administrator account.
+ * Identity (UID and verified email) and role ('administrator') are derived
+ * strictly from the verified Firebase Auth ID token — never from client input.
+ */
+export const bootstrapInitialAdmin = onCall({ cors: true }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Authentication required.');
+  }
+  if (!request.auth.token.email_verified) {
+    throw new HttpsError('permission-denied', 'Verified email address required for bootstrap.');
+  }
+
+  const verifiedEmail = String(request.auth.token.email ?? '').trim();
+  if (!verifiedEmail || verifiedEmail.toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL) {
+    throw new HttpsError(
+      'permission-denied',
+      'Only the authorized bootstrap administrator email may initialize the database.'
+    );
+  }
+
+  const { fullName, username, organizationName } = (request.data ?? {}) as {
+    fullName?: string;
+    username?: string;
+    organizationName?: string;
+  };
+
+  const cleanUsername = typeof username === 'string' ? username.trim() : '';
+  const usernameLower = cleanUsername.toLowerCase();
+  if (!/^[a-z0-9_.-]{3,48}$/.test(usernameLower)) {
+    throw new HttpsError('invalid-argument', 'Admin username must be 3–48 valid characters.');
+  }
+  const cleanFullName = typeof fullName === 'string' ? fullName.trim().slice(0, 120) : '';
+  if (cleanFullName.length < 2) {
+    throw new HttpsError('invalid-argument', 'Administrator full name is required.');
+  }
+  const cleanOrgName =
+    typeof organizationName === 'string' && organizationName.trim().length > 0
+      ? organizationName.trim().slice(0, 120)
+      : 'DARS Financial Operations';
+
+  const uid = request.auth.uid;
+
+  await db.runTransaction(async (tx) => {
+    const metaRef = db.collection('system_metadata').doc('bootstrap');
+    const userRef = db.collection('users').doc(uid);
+    const [metaSnap, userSnap] = await Promise.all([tx.get(metaRef), tx.get(userRef)]);
+
+    if (metaSnap.exists) {
+      throw new HttpsError('already-exists', 'System bootstrap has already been completed.');
+    }
+    if (userSnap.exists) {
+      throw new HttpsError('already-exists', 'Administrator user profile already exists.');
+    }
+
+    const now = FieldValue.serverTimestamp();
+    tx.set(metaRef, {
+      initialized: true,
+      schemaVersion: '2.0.0',
+      firstAdminUid: uid,
+      firstAdminEmail: verifiedEmail,
+      appVersion: '2.0.0',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    tx.set(db.collection('settings').doc('system'), {
+      organizationName: cleanOrgName,
+      organizationLogoUrl: '',
+      currencyCode: 'GHS',
+      defaultTheme: 'light',
+      language: 'en',
+      allowDuplicateDailyReports: false,
+      requireLoanApplicantsAmount: false,
+      bitMinPaymentMinor: 100,
+      bitDefaultCycleDays: 30,
+      backupSchedule: 'Manual',
+      updatedAt: now,
+      updatedBy: uid,
+    });
+
+    tx.set(userRef, {
+      uid,
+      username: cleanUsername,
+      usernameLower,
+      email: verifiedEmail,
+      fullName: cleanFullName,
+      roleId: 'administrator',
+      zoneIds: [],
+      isActive: true,
+      recordStatus: 'active',
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      createdBy: uid,
+      updatedBy: uid,
+    });
+
+    for (const roleDef of buildDefaultRoleDefs()) {
+      tx.set(db.collection('roles').doc(roleDef.id), {
+        id: roleDef.id,
+        name: roleDef.name,
+        description: roleDef.description,
+        permissions: roleDef.permissions,
+        recordStatus: 'active',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: uid,
+        updatedBy: uid,
+      });
+    }
+
+    for (const mod of SERVER_MODULE_LIST) {
+      tx.set(db.collection('permissions').doc(mod.key), {
+        moduleKey: mod.key,
+        label: mod.label,
+        actions: buildRoleActionSet({
+          view: true,
+          create: true,
+          edit: true,
+          delete: true,
+          approve: true,
+          reject: true,
+          export: true,
+          restore: true,
+          manageSettings: true,
+        }),
+        recordStatus: 'active',
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+        createdBy: uid,
+        updatedBy: uid,
+      });
+    }
+
+    tx.set(db.collection('audit_logs').doc(makeServerDocId('AUD')), {
+      userId: uid,
+      userEmail: verifiedEmail,
+      userRole: 'administrator',
+      action: 'SYSTEM_INITIALIZE',
+      recordType: 'system_metadata',
+      recordRef: 'bootstrap',
+      summary: `Initialized fresh DARS 2.0 database and first administrator account (${cleanUsername}).`,
+      createdAt: now,
+      createdBy: uid,
+    });
+  });
+
+  return { ok: true, uid, email: verifiedEmail };
 });
 
 /**

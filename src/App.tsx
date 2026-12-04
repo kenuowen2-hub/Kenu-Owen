@@ -37,7 +37,8 @@ export default function App() {
     if (!firebaseUser || !systemMetadata?.initialized) return false;
     if (isBootstrappedAdmin) return true;
     return Boolean(
-      userProfile &&
+      firebaseUser.emailVerified &&
+        userProfile &&
         userProfile.isActive &&
         userProfile.recordStatus === 'active'
     );

@@ -35,7 +35,8 @@ service cloud.firestore {
     function isBootstrappedAdmin() {
       return request.auth != null &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == 'kenuowen2@gmail.com' &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'kenuowen2@gmail.com' &&
         !exists(/databases/$(database)/documents/system_metadata/bootstrap);
     }
 
@@ -110,9 +111,9 @@ service cloud.firestore {
     }
 
     function hasRolePermission(moduleKey, action) {
-      return isEmailVerified() && (
-        (request.auth.token.email == 'kenuowen2@gmail.com' &&
-          !exists(/databases/$(database)/documents/system_metadata/bootstrap)) ||
+      return isBootstrappedAdmin() || (
+        isEmailVerified() &&
+        userDocExists() &&
         isVerifiedActiveRoleAllowed(userDoc(), moduleKey, action)
       );
     }
@@ -826,10 +827,25 @@ service cloud.firestore {
         incoming().createdBy == request.auth.uid &&
         incoming().updatedBy == request.auth.uid &&
         (
-          isAdmin() ||
+          isVerifiedRole('administrator') ||
           (
+            isBootstrappedAdmin() &&
             request.auth.uid == userId &&
-            incoming().email == request.auth.token.email &&
+            request.auth.token.email is string &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().roleId == 'administrator' &&
+            incoming().isActive == true &&
+            incoming().recordStatus == 'active' &&
+            incoming().version == 1 &&
+            (!('zoneIds' in incoming()) || incoming().zoneIds.size() == 0) &&
+            (!('agentId' in incoming()) || incoming().agentId == '') &&
+            (!('supervisorId' in incoming()) || incoming().supervisorId == '')
+          ) ||
+          (
+            exists(/databases/$(database)/documents/system_metadata/bootstrap) &&
+            request.auth.uid == userId &&
+            request.auth.token.email is string &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
             incoming().roleId == 'agent' &&
             incoming().isActive == false &&
             incoming().recordStatus == 'active' &&
@@ -849,7 +865,7 @@ service cloud.firestore {
         incoming().version == existing().version + 1 &&
         (
           (
-            isAdmin() &&
+            isVerifiedRole('administrator') &&
             (
               request.auth.uid != userId ||
               (
@@ -861,7 +877,7 @@ service cloud.firestore {
           ) ||
           (
             request.auth.uid == userId &&
-            isActiveUser() &&
+            isVerifiedActiveProfile() &&
             incoming().email == existing().email &&
             incoming().roleId == existing().roleId &&
             incoming().isActive == existing().isActive &&
@@ -873,7 +889,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isValidId(userId) && isAdmin() && request.auth.uid != userId;
+      allow delete: if isValidId(userId) && isVerifiedRole('administrator') && request.auth.uid != userId;
     }
 
     match /roles/{roleId} {
@@ -1310,7 +1326,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().userId == request.auth.uid &&
         incoming().createdBy == request.auth.uid &&
-        (!('userEmail' in incoming()) || incoming().userEmail == '' || incoming().userEmail == request.auth.token.email) &&
+        (!('userEmail' in incoming()) || incoming().userEmail == '' || (request.auth.token.email is string && incoming().userEmail.lower() == request.auth.token.email.lower())) &&
         (!('userRole' in incoming()) || incoming().userRole == '' || isBootstrappedAdmin() || incoming().userRole == userDoc().roleId);
       allow update: if false;
       allow delete: if false;
@@ -1358,10 +1374,19 @@ service cloud.firestore {
     }
 
     match /system_metadata/{metaId} {
-      allow get: if isValidId(metaId) && isSignedIn();
+      allow get: if isValidId(metaId) && ((metaId == 'bootstrap' && isSignedIn()) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(metaId) && isAdmin() && isValidSystemMetadata(incoming()) && hasValidTimestampsOnCreate(incoming());
-      allow update: if isValidId(metaId) && isAdmin() && isValidSystemMetadata(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow create: if isValidId(metaId) &&
+        metaId == 'bootstrap' &&
+        isBootstrappedAdmin() &&
+        isValidSystemMetadata(incoming()) &&
+        hasValidTimestampsOnCreate(incoming()) &&
+        incoming().initialized == true &&
+        incoming().firstAdminUid == request.auth.uid &&
+        'firstAdminEmail' in incoming() &&
+        incoming().firstAdminEmail is string &&
+        incoming().firstAdminEmail.lower() == request.auth.token.email.lower();
+      allow update: if false;
       allow delete: if false;
     }
 

@@ -169,3 +169,11 @@ export async function reviewBitChangeRemote(payload: {
 }): Promise<{ ok: boolean; approvalStatus: string }> {
   return callCloudFunction('reviewBitChange', payload);
 }
+
+export async function bootstrapInitialAdminRemote(payload: {
+  fullName: string;
+  username: string;
+  organizationName: string;
+}): Promise<{ ok: boolean; uid: string; email: string }> {
+  return callCloudFunction('bootstrapInitialAdmin', payload);
+}
